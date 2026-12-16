@@ -3,7 +3,20 @@
 // errors as { detail: "..." }. Routes not listed here still go to the network backend.
 
 import { getDatabase } from "./database.js";
-import { normalizeRecipeYield, parseIngredientLine, collapseWhitespace } from "./recipeText.js";
+import { HttpError } from "./errors.js";
+import {
+  RECIPE_SOURCES,
+  importRecipeIngredients,
+  queryTokenSet,
+  searchRecipeSource,
+} from "./recipeSources.js";
+import {
+  collapseWhitespace,
+  normalizeRecipeYield,
+  parseIngredientLine,
+  searchTokens,
+  splitRecipeShoppingIngredients,
+} from "./recipeText.js";
 import {
   SecureCredentialError,
   clearKrogerAccountTokens,
@@ -12,13 +25,7 @@ import {
   saveKrogerCredentials,
 } from "./secrets.js";
 
-export class HttpError extends Error {
-  constructor(status, detail) {
-    super(detail);
-    this.status = status;
-    this.detail = detail;
-  }
-}
+export { HttpError };
 
 const CUSTOM_RECIPE_SOURCE = "custom";
 
@@ -210,6 +217,115 @@ async function deleteSavedRecipe(_body, idText) {
   return { deleted: true };
 }
 
+async function refreshSavedRecipe(_body, idText) {
+  const row = await savedRecipeKey(requireRecipeId(idText));
+  if (row.source === CUSTOM_RECIPE_SOURCE) throw new HttpError(400, "Your own recipes have no source to load from.");
+  const recipe = await importRecipeIngredients(row.source, row.source_recipe_id);
+  return { saved_recipe: await saveRecipeRecord(row.source, row.source_recipe_id, recipe) };
+}
+
+// --- Recipe search and import ---
+
+// Your own saved recipes whose title contains every word of the meal (e.g. "chili" -> "Grandma's Chili").
+async function searchCustomRecipes(meal, limit = 5) {
+  const queryTokens = queryTokenSet(meal);
+  if (!queryTokens.size) return [];
+  const database = await getDatabase();
+  const rows = await database.query("SELECT id, title FROM saved_recipes WHERE source = ?", [CUSTOM_RECIPE_SOURCE]);
+  const matches = [];
+  for (const row of rows) {
+    const titleTokens = new Set(searchTokens(row.title));
+    if (![...queryTokens].every((token) => titleTokens.has(token))) continue;
+    let extra = 0;
+    for (const token of titleTokens) if (!queryTokens.has(token)) extra += 1;
+    matches.push({ extra, sortTitle: row.title.toLowerCase(), row });
+  }
+  matches.sort((left, right) =>
+    left.extra - right.extra || (left.sortTitle < right.sortTitle ? -1 : left.sortTitle > right.sortTitle ? 1 : 0));
+  return matches.slice(0, limit).map(({ row }) => ({ id: String(row.id), title: row.title, url: "" }));
+}
+
+// Run tasks with at most `limit` in flight (the PC uses an 8-thread pool).
+async function mapWithLimit(items, limit, task) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await task(items[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
+async function searchRecipes(body) {
+  const meals = body?.meals;
+  if (!Array.isArray(meals) || meals.length < 1 || meals.length > 10 || meals.some((meal) => typeof meal !== "string")) {
+    throw new HttpError(422, "Invalid meals.");
+  }
+  const requestedSources = body.sources ?? RECIPE_SOURCES;
+  if (
+    !Array.isArray(requestedSources) || !requestedSources.length ||
+    requestedSources.some((source) => !RECIPE_SOURCES.includes(source))
+  ) {
+    throw new HttpError(422, "Invalid recipe sources.");
+  }
+  const uniqueMeals = [...new Set(meals.map((meal) => meal.trim()).filter(Boolean))];
+  const sources = [...new Set(requestedSources)];
+  if (!uniqueMeals.length) throw new HttpError(422, "Add at least one meal to search.");
+
+  const pairs = uniqueMeals.flatMap((meal) => sources.map((source) => [meal, source]));
+  const found = await mapWithLimit(pairs, 8, ([meal, source]) => searchRecipeSource(meal, source, searchCustomRecipes));
+  return {
+    results: uniqueMeals.map((meal, mealIndex) => ({
+      meal,
+      sources: found.slice(mealIndex * sources.length, (mealIndex + 1) * sources.length),
+    })),
+  };
+}
+
+async function loadSavedRecipe(recipeId) {
+  const database = await getDatabase();
+  const [row] = await database.query("SELECT * FROM saved_recipes WHERE id = ?", [recipeId]);
+  return row ? serializeSavedRecipe(row) : null;
+}
+
+async function importRecipe(body) {
+  const source = body?.source;
+  if (!RECIPE_SOURCES.includes(source)) throw new HttpError(422, "Invalid recipe source.");
+  const recipeId = requireString(body, "recipe_id", { min: 1, max: 500, label: "recipe id" });
+  const skipPantrySeasonings = body.skip_pantry_seasonings ?? true;
+  if (typeof skipPantrySeasonings !== "boolean") throw new HttpError(422, "Invalid skip_pantry_seasonings.");
+
+  let recipe;
+  let savedRecipe;
+  if (source === CUSTOM_RECIPE_SOURCE) {
+    // Already in the cookbook; just build the shopping list from it.
+    savedRecipe = /^\d+$/.test(recipeId) ? await loadSavedRecipe(Number(recipeId)) : null;
+    if (!savedRecipe || savedRecipe.source !== CUSTOM_RECIPE_SOURCE) {
+      throw new HttpError(404, "That recipe is no longer in your saved recipes.");
+    }
+    const { title, url, ingredients, instructions, servings } = savedRecipe;
+    recipe = { title, url, ingredients, instructions, servings };
+  } else {
+    recipe = await importRecipeIngredients(source, recipeId);
+    savedRecipe = await saveRecipeRecord(source, recipeId, recipe);
+  }
+  const [shoppingIngredients, excludedSeasonings] = splitRecipeShoppingIngredients(
+    recipe.ingredients,
+    skipPantrySeasonings,
+  );
+  return {
+    ...recipe,
+    saved_recipe: savedRecipe,
+    shopping_ingredients: shoppingIngredients,
+    excluded_seasonings: excludedSeasonings.map((ingredient) => ingredient.name),
+    excluded_ingredients: excludedSeasonings,
+  };
+}
+
 // --- Router ---
 
 const ROUTES = [
@@ -222,6 +338,9 @@ const ROUTES = [
   ["POST", /^\/api\/recipes\/custom$/, createCustomRecipe],
   ["PUT", /^\/api\/recipes\/custom\/([^/]+)$/, updateCustomRecipe],
   ["DELETE", /^\/api\/recipes\/saved\/([^/]+)$/, deleteSavedRecipe],
+  ["POST", /^\/api\/recipes\/saved\/([^/]+)\/refresh$/, refreshSavedRecipe],
+  ["POST", /^\/api\/recipes\/search$/, searchRecipes],
+  ["POST", /^\/api\/recipes\/import$/, importRecipe],
 ];
 
 function jsonResponse(status, body) {

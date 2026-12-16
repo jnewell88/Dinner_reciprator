@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { formatRecipeAmount, normalizeRecipeYield, parseIngredientLine } from "../../src/local/recipeText.js";
+import {
+  formatRecipeAmount,
+  isGenericPantrySeasoning,
+  normalizeIngredientName,
+  normalizeRecipeInstructions,
+  normalizeRecipeYield,
+  parseIngredientLine,
+  searchTokens,
+  splitRecipeShoppingIngredients,
+} from "../../src/local/recipeText.js";
 
 // Expected values were generated from the Python helpers in api.py, which these functions mirror.
 const PARSED_LINES = {
@@ -63,5 +72,76 @@ describe("normalizeRecipeYield (normalize_recipe_yield)", () => {
     expect(normalizeRecipeYield(["4", "4 servings"])).toBe("4 servings");
     expect(normalizeRecipeYield([6])).toBe("6 servings");
     expect(normalizeRecipeYield(null)).toBe("");
+  });
+});
+
+const PANTRY_SEASONINGS = {
+  "kosher salt": true,
+  "salt and freshly ground black pepper to taste": true,
+  "Olive Oil, plus more for drizzling": true,
+  "ground cumin": true,
+  "dried oregano": true,
+  "taco seasoning": false,
+  "garam masala": false,
+  "2 tsp garlic powder": false,
+  "smoked paprika (optional)": true,
+  "chicken breasts": false,
+  "crushed red pepper flakes": true,
+  "fresh grated ginger": true,
+  "low sodium soy sauce": true,
+  "bay leaf": false, // Python quirk: the pattern is "bay leaves?"
+  "cumin seeds": false,
+};
+
+describe("isGenericPantrySeasoning (is_generic_pantry_seasoning)", () => {
+  for (const [name, expected] of Object.entries(PANTRY_SEASONINGS)) {
+    it(name, () => expect(isGenericPantrySeasoning(name)).toBe(expected));
+  }
+  it("splits shopping ingredients only when skipping seasonings", () => {
+    const ingredients = [{ name: "kosher salt", amount: "1 tsp" }, { name: "chicken breasts", amount: "2" }];
+    expect(splitRecipeShoppingIngredients(ingredients, true)).toEqual([[ingredients[1]], [ingredients[0]]]);
+    expect(splitRecipeShoppingIngredients(ingredients, false)).toEqual([ingredients, []]);
+  });
+});
+
+describe("normalizeRecipeInstructions (normalize_recipe_instructions)", () => {
+  const cases = [
+    ["Step one.\nStep two.\r\n\r\nStep  three &amp; four.", ["Step one.", "Step two.", "Step three & four."]],
+    ["<p>Mix</p>\n<p>Bake</p>", ["Mix", "Bake"]],
+    [
+      [
+        { "@type": "HowToStep", text: "Boil water." },
+        { "@type": "HowToSection", itemListElement: [{ text: "Add pasta." }, { text: "Drain." }] },
+      ],
+      ["Boil water.", "Add pasta.", "Drain."],
+    ],
+    [{ text: "Serve." }, ["Serve."]],
+    [null, []],
+    [5, []],
+  ];
+  cases.forEach(([value, expected], index) => {
+    it(`case ${index + 1}`, () => expect(normalizeRecipeInstructions(value)).toEqual(expected));
+  });
+});
+
+describe("searchTokens (search_tokens)", () => {
+  const cases = {
+    "Bread Crumbs": ["breadcrumb"],
+    "Cherries and tomatoes": ["cherry", "and", "tomato"],
+    "Chilli beans": ["chile", "bean"],
+    "glass dishes": ["glass", "dishe"],
+    "Beef Chili!": ["beef", "chile"],
+  };
+  for (const [value, expected] of Object.entries(cases)) {
+    it(value, () => expect(searchTokens(value)).toEqual(expected));
+  }
+});
+
+describe("normalizeIngredientName (normalize_ingredient_name)", () => {
+  it("drops egg size words that are already in the amount", () => {
+    expect(normalizeIngredientName("large eggs", "2 large")).toBe("eggs");
+    expect(normalizeIngredientName("Large Eggs", "3 large")).toBe("Eggs");
+    expect(normalizeIngredientName("large onion", "1 large")).toBe("large onion");
+    expect(normalizeIngredientName(" eggs ", "2")).toBe("eggs");
   });
 });

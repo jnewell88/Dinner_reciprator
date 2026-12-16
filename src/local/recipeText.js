@@ -1,10 +1,24 @@
 // On-device ports of recipe text helpers in api.py. Keep these in sync:
-//   formatRecipeAmount   <- format_recipe_amount()
-//   normalizeRecipeYield <- normalize_recipe_yield()
-//   parseIngredientLine  <- parse_budget_bytes_ingredient()
+//   formatRecipeAmount             <- format_recipe_amount()
+//   normalizeRecipeYield           <- normalize_recipe_yield()
+//   parseIngredientLine            <- parse_budget_bytes_ingredient()
+//   normalizeRecipeInstructions    <- normalize_recipe_instructions()
+//   normalizeIngredientName        <- normalize_ingredient_name()
+//   isGenericPantrySeasoning       <- is_generic_pantry_seasoning() (+ GENERIC_PANTRY_SEASONING_PATTERNS)
+//   splitRecipeShoppingIngredients <- split_recipe_shopping_ingredients()
+//   searchTokens                   <- search_tokens()
 // tests/js/recipeText.test.js holds fixtures generated from the Python versions.
 
-const NAMED_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+const NAMED_ENTITIES = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
+  rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", sbquo: "‚", bdquo: "„",
+  ndash: "–", mdash: "—", hellip: "…", deg: "°", frac12: "½", frac14: "¼",
+  frac34: "¾", frac13: "⅓", frac23: "⅔", frac18: "⅛", times: "×", copy: "©",
+  reg: "®", trade: "™", middot: "·", bull: "•", eacute: "é", egrave: "è",
+  ecirc: "ê", aacute: "á", agrave: "à", acirc: "â", iacute: "í", oacute: "ó",
+  uacute: "ú", ntilde: "ñ", ccedil: "ç", uuml: "ü", ouml: "ö", auml: "ä",
+  iuml: "ï", euml: "ë", szlig: "ß", Eacute: "É", Ntilde: "Ñ",
+};
 
 // Covers the entities recipe text actually uses; Python's html.unescape() knows the full list.
 export function unescapeHtml(text) {
@@ -13,7 +27,7 @@ export function unescapeHtml(text) {
       const code = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
     }
-    return NAMED_ENTITIES[body.toLowerCase()] ?? entity;
+    return NAMED_ENTITIES[body] ?? NAMED_ENTITIES[body.toLowerCase()] ?? entity;
   });
 }
 
@@ -101,4 +115,85 @@ export function parseIngredientLine(value) {
     .split("(", 1)[0]
     .replace(/^[ ,.;]+|[ ,.;]+$/g, "");
   return { name: name || value.trim(), amount: formatRecipeAmount(amount) };
+}
+
+export function normalizeRecipeInstructions(value) {
+  if (typeof value === "string") {
+    const text = unescapeHtml(value).replace(/<[^>]+>/g, " ");
+    return text.split(/(?:\r?\n)+/).filter((step) => step.trim()).map(collapseWhitespace);
+  }
+  if (Array.isArray(value)) return value.flatMap(normalizeRecipeInstructions);
+  if (value && typeof value === "object") {
+    if (typeof value.text === "string") return normalizeRecipeInstructions(value.text);
+    return normalizeRecipeInstructions(value.itemListElement ?? []);
+  }
+  return [];
+}
+
+// "large eggs" with amount "2 large" -> "eggs".
+export function normalizeIngredientName(name, amount) {
+  const amountWords = new Set(amount.toLowerCase().match(/[a-z]+/g) ?? []);
+  for (const size of ["large", "medium", "small"]) {
+    const prefix = `${size} `;
+    if (amountWords.has(size) && name.toLowerCase().startsWith(prefix) && name.toLowerCase().includes("egg")) {
+      return name.slice(prefix.length).trim();
+    }
+  }
+  return name.trim();
+}
+
+const GENERIC_PANTRY_SEASONING_PATTERNS = [
+  "(?:kosher |sea |table )?salt(?: and (?:freshly (?:cracked |ground )?)?(?:black |white )?pepper)?(?: to taste)?",
+  "(?:freshly cracked |ground )?(?:black|white) pepper",
+  "olive oil",
+  "cooking spray",
+  "extra virgin olive oil",
+  "(?:crushed )?red pepper(?: flakes)?",
+  "(?:vegetable|canola|neutral|cooking) oil",
+  "baking (?:soda|powder)",
+  "(?:apple cider|white|distilled white|rice|red wine|white wine|balsamic) vinegar",
+  "(?:low sodium |reduced sodium |light |dark )?soy sauce",
+  "(?:grated |minced |fresh |grated fresh |minced fresh |fresh grated )?ginger(?: root)?",
+  "(?:dried )?(?:oregano|thyme|rosemary|marjoram|sage)",
+  "italian seasoning",
+  "garlic powder",
+  "onion powder",
+  "(?:smoked )?paprika",
+  "ground cumin",
+  "cumin",
+  "chili powder",
+  "cayenne pepper",
+  "bay leaves?",
+].map((pattern) => new RegExp(`^(?:${pattern})$`));
+
+export function isGenericPantrySeasoning(name) {
+  // Drop trailing notes such as ", plus more to taste" or ", for serving".
+  let normalized = name.split(",", 1)[0].split("(", 1)[0].toLowerCase().replace(/[^a-z ]/g, " ");
+  normalized = collapseWhitespace(normalized).replace(/^(?:freshly cracked|ground|dried)\s+/, "");
+  if (/\b(?:taco seasoning|saffron|garam masala|zaatar|za atar|cajun seasoning|five spice)\b/.test(normalized)) {
+    return false;
+  }
+  return GENERIC_PANTRY_SEASONING_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+// -> [shoppingIngredients, excludedSeasonings]
+export function splitRecipeShoppingIngredients(ingredients, skipPantrySeasonings) {
+  if (!skipPantrySeasonings) return [ingredients, []];
+  const shopping = [];
+  const excluded = [];
+  for (const ingredient of ingredients) {
+    (isGenericPantrySeasoning(ingredient.name) ? excluded : shopping).push(ingredient);
+  }
+  return [shopping, excluded];
+}
+
+export function searchTokens(value) {
+  const normalized = value.toLowerCase().replace(/\bbread\s+crumbs\b/g, "breadcrumbs");
+  return (normalized.match(/[a-z0-9]+/g) ?? []).map((token) => {
+    if (token.endsWith("ies") && token.length > 4) token = `${token.slice(0, -3)}y`;
+    else if (token.endsWith("oes") && token.length > 4) token = token.slice(0, -2);
+    else if (token.endsWith("s") && !token.endsWith("ss") && token.length > 3) token = token.slice(0, -1);
+    if (["chili", "chily", "chilli", "chile"].includes(token)) token = "chile";
+    return token;
+  });
 }

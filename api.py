@@ -5,6 +5,7 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from fractions import Fraction
@@ -20,10 +21,11 @@ from urllib.parse import urlencode
 
 import requests
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from config import KROGER_REDIRECT_URI
+from config import KROGER_REDIRECT_URI, MOBILE_APP_ORIGINS
 from src import database
 from src.kroger_client import (
     KrogerAccountAuthorizationError,
@@ -44,6 +46,12 @@ from src.secure_credentials import (
 )
 
 app = FastAPI(title="Dinner Reciprator API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=MOBILE_APP_ORIGINS,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Content-Type"],
+)
 def serialize_saved_recipe(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -882,7 +890,7 @@ class StoreSearchRequest(BaseModel):
     zip_code: str = Field(min_length=5, max_length=10)
 
 
-RecipeSource = Literal["themealdb", "budgetbytes", "allrecipes", "pioneerwoman"]
+RecipeSource = Literal["themealdb", "budgetbytes", "allrecipes", "pioneerwoman", "custom"]
 RECIPE_PAGE_HOSTS = {
     "budgetbytes": "www.budgetbytes.com",
     "allrecipes": "www.allrecipes.com",
@@ -893,7 +901,7 @@ RECIPE_PAGE_HOSTS = {
 class RecipeSearchRequest(BaseModel):
     meals: list[str] = Field(min_length=1, max_length=10)
     sources: list[RecipeSource] = Field(
-        default_factory=lambda: ["themealdb", "budgetbytes", "allrecipes", "pioneerwoman"], min_length=1
+        default_factory=lambda: ["custom", "themealdb", "budgetbytes", "allrecipes", "pioneerwoman"], min_length=1
     )
 
 
@@ -1418,16 +1426,37 @@ def search_pioneer_woman_recipes(meal: str) -> list[dict[str, Any]]:
     return rank_pioneer_woman_recipes(meal, load_pioneer_woman_index())
 
 
+def search_custom_recipes(meal: str, limit: int = 5) -> list[dict[str, Any]]:
+    """Your own saved recipes whose title contains every word of the meal (e.g. "chili" -> "Grandma's Chili")."""
+    query_tokens = set(search_tokens(meal)) - PIONEER_WOMAN_SLUG_NOISE
+    if not query_tokens:
+        return []
+    with database.connect() as connection:
+        rows = connection.execute(
+            "SELECT id, title FROM saved_recipes WHERE source = ?", (CUSTOM_RECIPE_SOURCE,)
+        ).fetchall()
+    matches = []
+    for row in rows:
+        title_tokens = set(search_tokens(row["title"]))
+        if query_tokens <= title_tokens:
+            matches.append((len(title_tokens - query_tokens), row["title"].lower(), row))
+    matches.sort(key=lambda match: match[:2])
+    return [{"id": str(row["id"]), "title": row["title"], "url": ""} for _, _, row in matches[:limit]]
+
+
 def search_recipe_source(meal: str, source: str) -> dict[str, Any]:
     source_name = {
         "themealdb": "TheMealDB",
         "budgetbytes": "Budget Bytes",
         "allrecipes": "Allrecipes",
         "pioneerwoman": "The Pioneer Woman",
+        "custom": "Your recipes",
     }[source]
 
     try:
-        if source == "themealdb":
+        if source == "custom":
+            recipes = search_custom_recipes(meal)
+        elif source == "themealdb":
             response = requests.get(
                 "https://www.themealdb.com/api/json/v1/1/search.php",
                 params={"s": meal},
@@ -1581,8 +1610,16 @@ def search_recipes(request: RecipeSearchRequest) -> dict[str, list[dict[str, Any
 
 @app.post("/api/recipes/import")
 def import_recipe(request: RecipeImportRequest) -> dict[str, Any]:
-    recipe = import_recipe_ingredients(request)
-    saved_recipe = save_recipe_record(request.source, request.recipe_id, recipe)
+    if request.source == CUSTOM_RECIPE_SOURCE:
+        # Already in the cookbook; just build the shopping list from it.
+        found = load_saved_recipes([int(request.recipe_id)]) if request.recipe_id.isdigit() else []
+        if not found or found[0]["source"] != CUSTOM_RECIPE_SOURCE:
+            raise HTTPException(status_code=404, detail="That recipe is no longer in your saved recipes.")
+        saved_recipe = found[0]
+        recipe = {key: saved_recipe[key] for key in ("title", "url", "ingredients", "instructions", "servings")}
+    else:
+        recipe = import_recipe_ingredients(request)
+        saved_recipe = save_recipe_record(request.source, request.recipe_id, recipe)
     shopping_ingredients, excluded_seasonings = split_recipe_shopping_ingredients(
         recipe["ingredients"], request.skip_pantry_seasonings
     )
@@ -1605,6 +1642,60 @@ def list_saved_recipes() -> dict[str, list[dict[str, Any]]]:
     return {"recipes": [serialize_saved_recipe(row) for row in rows]}
 
 
+CUSTOM_RECIPE_SOURCE = "custom"
+
+
+class CustomRecipeRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    servings: str = Field(default="", max_length=60)
+    # One ingredient per line ("2 cups flour"), one step per line.
+    ingredients: list[str] = Field(max_length=100)
+    instructions: list[str] = Field(default_factory=list, max_length=100)
+
+    @field_validator("ingredients", "instructions")
+    @classmethod
+    def strip_lines(cls, lines: list[str]) -> list[str]:
+        cleaned = [" ".join(line.split()) for line in lines]
+        if any(len(line) > 1000 for line in cleaned):
+            raise ValueError("Each line must be 1000 characters or fewer.")
+        return [line for line in cleaned if line]
+
+
+def custom_recipe_record(request: CustomRecipeRequest) -> dict[str, Any]:
+    title = " ".join(request.title.split())
+    if not title:
+        raise HTTPException(status_code=422, detail="Give the recipe a name.")
+    if not request.ingredients:
+        raise HTTPException(status_code=422, detail="Add at least one ingredient.")
+    return {
+        "title": title,
+        "url": "",
+        "ingredients": [parse_budget_bytes_ingredient(line) for line in request.ingredients],
+        "instructions": request.instructions,
+        "servings": normalize_recipe_yield(request.servings.strip()),
+    }
+
+
+@app.post("/api/recipes/custom")
+def create_custom_recipe(request: CustomRecipeRequest) -> dict[str, Any]:
+    recipe = custom_recipe_record(request)
+    return {"saved_recipe": save_recipe_record(CUSTOM_RECIPE_SOURCE, uuid.uuid4().hex, recipe)}
+
+
+@app.put("/api/recipes/custom/{recipe_id}")
+def update_custom_recipe(recipe_id: int, request: CustomRecipeRequest) -> dict[str, Any]:
+    recipe = custom_recipe_record(request)
+    with database.connect() as connection:
+        row = connection.execute(
+            "SELECT source, source_recipe_id FROM saved_recipes WHERE id = ?", (recipe_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Saved recipe was not found.")
+    if row[0] != CUSTOM_RECIPE_SOURCE:
+        raise HTTPException(status_code=400, detail="Only your own recipes can be edited.")
+    return {"saved_recipe": save_recipe_record(CUSTOM_RECIPE_SOURCE, row[1], recipe)}
+
+
 @app.post("/api/recipes/saved/{recipe_id}/refresh")
 def refresh_saved_recipe(recipe_id: int) -> dict[str, Any]:
     """Re-fetch a saved recipe from its source (e.g. to fill in instructions saved before they were kept)."""
@@ -1614,6 +1705,8 @@ def refresh_saved_recipe(recipe_id: int) -> dict[str, Any]:
         ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Saved recipe was not found.")
+    if row[0] == CUSTOM_RECIPE_SOURCE:
+        raise HTTPException(status_code=400, detail="Your own recipes have no source to load from.")
     recipe = import_recipe_ingredients(RecipeImportRequest(source=row[0], recipe_id=row[1]))
     return {"saved_recipe": save_recipe_record(row[0], row[1], recipe)}
 

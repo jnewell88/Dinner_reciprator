@@ -1,3 +1,5 @@
+import { apiFetch } from "./api.js";
+
 // Shared cart helpers for the Shopping and Meal Plan tabs.
 
 // Packages to buy: a hand-edited quantity, else the cost estimate's package count.
@@ -32,7 +34,7 @@ export class CartError extends Error {
 }
 
 export async function addLinesToCart(lines) {
-  const response = await fetch("/api/cart/add", {
+  const response = await apiFetch("/api/cart/add", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ items: lines, modality: "PICKUP" }),

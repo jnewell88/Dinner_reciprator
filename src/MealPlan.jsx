@@ -3,6 +3,7 @@ import { LoaderCircle, Plus, RefreshCw, Search, ShoppingCart, Undo2, X } from "l
 import {
   CartError, DILLONS_CART_URL, addLinesToCart, cartAddedMessage, cartLines, clampQuantity, itemCost, itemQuantity,
 } from "./cart.js";
+import { apiFetch } from "./api.js";
 import { SCALE_OPTIONS, scaleServings } from "./scaling.js";
 
 const DEFAULT_FILTERS = {
@@ -124,7 +125,7 @@ export default function MealPlan({
   }
 
   async function postJson(url, body, fallbackMessage) {
-    const response = await fetch(url, {
+    const response = await apiFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),

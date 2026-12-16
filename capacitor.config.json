@@ -1,0 +1,8 @@
+{
+  "appId": "com.supperrun.app",
+  "appName": "Supper Run",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false
+  }
+}

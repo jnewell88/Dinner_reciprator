@@ -42,6 +42,7 @@ The React app currently includes shopping-list/product matching, quantity-aware 
 - TheMealDB and Budget Bytes provide structured ingredients and instructions.
 - Allrecipes search works at `/search?q=...`; recipe pages expose Recipe JSON-LD. Imports keep ingredients, instructions, and the canonical source URL (the saved view always links back to the original). `POST /api/recipes/saved/{id}/refresh` re-fetches a saved recipe; the UI offers it as "Load instructions from source" for recipes saved before instructions were kept.
 - The Pioneer Woman: `robots.txt` disallows `/search`, so search runs against a 24-hour in-memory cache of the public content sitemap (`/food-cooking/recipes/a<id>/<slug>/` URLs, titles from slugs). Imports use the page's Recipe JSON-LD (ingredients and instructions, with the source link).
+- Custom recipes: `POST /api/recipes/custom` and `PUT /api/recipes/custom/{id}` (`CustomRecipeRequest`: title, optional servings, ingredient lines, instruction lines). Stored as source `custom` with a random `source_recipe_id` and empty `url`. Ingredient lines are parsed with `parse_budget_bytes_ingredient()`. Only custom recipes can be edited, and they can't be refreshed. The Saved recipes tab has "Add your own" and a pencil Edit button. They work in Meal Plan like any saved recipe. Recipe search has a `custom` source ("Your recipes" checkbox, on by default): `search_custom_recipes()` matches titles containing every word of the meal, and importing one (`recipe_id` = saved id) builds the shopping list from the saved row without re-saving it.
 - Servings come from JSON-LD `recipeYield` (`normalize_recipe_yield()`, stored in the `servings` column, added by migration in `src/database.py`); TheMealDB has none. Recipes saved earlier get servings via "Load from source" (refresh endpoint).
 - Scaling (1×/2×/4×): `scale_amount()`/`scale_servings()` in `api.py` and their mirror in `src/scaling.js` (keep in sync). Saved-recipe view scales display only; `/api/plan` takes `recipe_scales` and scales ingredient amounts before merging.
 - `format_recipe_amount()` renders decimal measurements as fractions: approximate common fractions when close, otherwise exact rational fractions.
@@ -78,6 +79,16 @@ The React app currently includes shopping-list/product matching, quantity-aware 
 - In a can/jar context, cut words stay in the term (diced green chilies). chili/chile/chilies/chiles normalise to one token. Ranking penalises products containing another main ingredient the recipe didn't name (tomatoes in Rotel-style blends).
 - Kroger token rejections (400/401/403) raise `KrogerAuthenticationError` and produce a 502 telling the user to check their Settings credentials.
 - Tests: `.venv/bin/python -m unittest discover -s tests -t .` (stdlib unittest with a fake Kroger client; no network). `starlette.testclient` is unavailable because `httpx2` is not installed.
+
+## Android App (Capacitor)
+
+- `capacitor.config.json` (appId `com.supperrun.app`, webDir `dist`) wraps the React build; the native project is `android/`. Capacitor 6 because the machine has Node 18 (Capacitor 7 needs Node 20).
+- JDK 17 and the Android SDK are user-installed at `~/Android/jdk` and `~/Android/Sdk` (no system packages). `scripts/build-android.sh` defaults `JAVA_HOME`/`ANDROID_HOME` to those.
+- Build: `VITE_API_BASE=https://<host>.<tailnet>.ts.net npm run android:apk` -> `android/app/build/outputs/apk/debug/app-debug.apk`. Plain `npm run build` leaves `VITE_API_BASE` empty, so the browser app keeps using the Vite `/api` proxy.
+- All frontend API calls go through `apiFetch()` in `src/api.js`; never call `fetch("/api...")` directly.
+- Backend reachability: uvicorn stays on 127.0.0.1:8000 and `tailscale serve --bg 8000` exposes it over HTTPS to the tailnet only. CORS allows only `MOBILE_APP_ORIGINS` (`https://localhost`, the Capacitor WebView origin) in `config.py`. There is no app-level auth; anyone on the tailnet can use the API.
+- Dillons account linking cannot run from the phone (the Kroger redirect is localhost). Shopper tokens are server-side, so connecting on the PC covers the phone; the app shows that message instead (`IS_REMOTE_CLIENT`).
+- Phone layout: at <=760px the tab strip scrolls horizontally and Meal Plan rows put servings under the title.
 
 ## Next Checks and Known Gaps
 

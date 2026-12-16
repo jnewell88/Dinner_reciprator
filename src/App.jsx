@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
+import { IS_REMOTE_CLIENT, apiFetch } from "./api.js";
 import MealPlan from "./MealPlan.jsx";
 import {
   CartError, DILLONS_CART_URL, addLinesToCart, cartAddedMessage, cartLines, clampQuantity, itemCost, itemQuantity,
 } from "./cart.js";
 import { SCALE_OPTIONS, scaleAmount, scaleServings } from "./scaling.js";
-import { ExternalLink, LoaderCircle, MapPin, Plus, Search, ShoppingBasket, ShoppingCart, Trash2, Undo2, X } from "lucide-react";
+import { ExternalLink, LoaderCircle, MapPin, Pencil, Plus, Search, ShoppingBasket, ShoppingCart, Trash2, Undo2, X } from "lucide-react";
 
 // The sample list earlier versions started with; a saved list that is exactly this is treated as empty.
 const FORMER_STARTER_INGREDIENTS = ["whole milk", "large eggs", "boneless chicken breast", "rolled oats"];
@@ -33,6 +34,7 @@ const RECIPE_SOURCE_NAMES = {
   budgetbytes: "Budget Bytes",
   allrecipes: "Allrecipes",
   pioneerwoman: "The Pioneer Woman",
+  custom: "Your recipe",
 };
 
 function formatPrice(price) {
@@ -99,6 +101,9 @@ export default function App() {
   const [savedRecipesError, setSavedRecipesError] = useState("");
   const [refreshingRecipeId, setRefreshingRecipeId] = useState(null);
   const [recipeScales, setRecipeScales] = useState({});
+  const [recipeEditor, setRecipeEditor] = useState(null);
+  const [isSavingRecipe, setIsSavingRecipe] = useState(false);
+  const [recipeEditorError, setRecipeEditorError] = useState("");
   const [krogerConfigured, setKrogerConfigured] = useState(null);
   const [krogerClientId, setKrogerClientId] = useState("");
   const [krogerClientSecret, setKrogerClientSecret] = useState("");
@@ -126,7 +131,7 @@ export default function App() {
     return [];
   });
   const [newMeal, setNewMeal] = useState("");
-  const [recipeSources, setRecipeSources] = useState(["themealdb", "budgetbytes", "allrecipes", "pioneerwoman"]);
+  const [recipeSources, setRecipeSources] = useState(["custom", "themealdb", "budgetbytes", "allrecipes", "pioneerwoman"]);
   const [recipeResults, setRecipeResults] = useState(null);
   const [isCheckingRecipes, setIsCheckingRecipes] = useState(false);
   const [recipeError, setRecipeError] = useState("");
@@ -169,7 +174,7 @@ export default function App() {
     setIsLoadingSavedRecipes(true);
     setSavedRecipesError("");
 
-    fetch("/api/recipes/saved")
+    apiFetch("/api/recipes/saved")
       .then(async (response) => {
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || "Saved recipes could not be loaded.");
@@ -244,7 +249,7 @@ export default function App() {
   useEffect(() => {
     if (activeTab !== "settings") return undefined;
     let isCurrent = true;
-    fetch("/api/settings/kroger")
+    apiFetch("/api/settings/kroger")
       .then(async (response) => {
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || "Credential status could not be loaded.");
@@ -325,7 +330,7 @@ export default function App() {
     setIsFindingStores(true);
 
     try {
-      const response = await fetch("/api/stores", {
+      const response = await apiFetch("/api/stores", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ zip_code: zipCode.trim() }),
@@ -370,7 +375,7 @@ export default function App() {
     }));
     updateResult(index, { restockLoading: true, restockError: "" });
     try {
-      const response = await fetch("/api/search", {
+      const response = await apiFetch("/api/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -396,7 +401,7 @@ export default function App() {
     setIsLoading(true);
 
     try {
-      const response = await fetch("/api/search", {
+      const response = await apiFetch("/api/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...searchFilters(), ingredients }),
@@ -421,7 +426,7 @@ export default function App() {
     const result = results[index];
     updateResult(index, { alternativesLoading: true, alternativesError: "", alternatives: null });
     try {
-      const response = await fetch("/api/search/alternatives", {
+      const response = await apiFetch("/api/search/alternatives", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -461,7 +466,7 @@ export default function App() {
     setIsCheckingRecipes(true);
 
     try {
-      const response = await fetch("/api/recipes/search", {
+      const response = await apiFetch("/api/recipes/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ meals: mealIdeas, sources: recipeSources }),
@@ -483,12 +488,12 @@ export default function App() {
     setImportingRecipe(importKey);
 
     try {
-      const response = await fetch("/api/recipes/import", {
+      const response = await apiFetch("/api/recipes/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           source: source.source,
-          recipe_id: source.source === "themealdb" ? recipe.id : recipe.url,
+          recipe_id: ["themealdb", "custom"].includes(source.source) ? String(recipe.id) : recipe.url,
           skip_pantry_seasonings: skipPantrySeasonings,
         }),
       });
@@ -504,9 +509,10 @@ export default function App() {
         data.saved_recipe,
         ...current.filter((savedRecipe) => savedRecipe.id !== data.saved_recipe.id),
       ]);
+      const savedNote = source.source === "custom" ? "" : " Full recipe saved for cooking.";
       setRecipeNotice(data.excluded_seasonings?.length
-        ? `Shopping list replaced with ${shoppingIngredients.length} items; skipped pantry seasonings: ${data.excluded_seasonings.join(", ")} (add any you're out of from the shopping list). Full recipe saved for cooking.`
-        : `Shopping list replaced with ${data.title}; full recipe saved for cooking.`);
+        ? `Shopping list replaced with ${shoppingIngredients.length} items; skipped pantry seasonings: ${data.excluded_seasonings.join(", ")} (add any you're out of from the shopping list).${savedNote}`
+        : `Shopping list replaced with ${data.title}.${savedNote}`);
       setResults(null);
     } catch (requestError) {
       setRecipeError(requestError.message || "Could not import recipe ingredients.");
@@ -519,7 +525,7 @@ export default function App() {
     setSavedRecipesError("");
     setRefreshingRecipeId(recipeId);
     try {
-      const response = await fetch(`/api/recipes/saved/${recipeId}/refresh`, { method: "POST" });
+      const response = await apiFetch(`/api/recipes/saved/${recipeId}/refresh`, { method: "POST" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Recipe could not be refreshed.");
       setSavedRecipes((current) => current.map((recipe) => (recipe.id === recipeId ? data.saved_recipe : recipe)));
@@ -533,12 +539,65 @@ export default function App() {
   async function removeSavedRecipe(recipeId) {
     setSavedRecipesError("");
     try {
-      const response = await fetch(`/api/recipes/saved/${recipeId}`, { method: "DELETE" });
+      const response = await apiFetch(`/api/recipes/saved/${recipeId}`, { method: "DELETE" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Recipe could not be removed.");
       setSavedRecipes((current) => current.filter((recipe) => recipe.id !== recipeId));
     } catch (requestError) {
       setSavedRecipesError(requestError.message || "Could not update the recipe library.");
+    }
+  }
+
+  function openRecipeEditor(recipe = null) {
+    setRecipeEditorError("");
+    setRecipeEditor(recipe
+      ? {
+        id: recipe.id,
+        title: recipe.title,
+        servings: recipe.servings || "",
+        ingredients: recipe.ingredients.map((ingredient) => [ingredient.amount, ingredient.name].filter(Boolean).join(" ")).join("\n"),
+        instructions: recipe.instructions.join("\n"),
+      }
+      : { id: null, title: "", servings: "", ingredients: "", instructions: "" });
+  }
+
+  function updateRecipeEditor(field, value) {
+    setRecipeEditor((current) => ({ ...current, [field]: value }));
+  }
+
+  async function saveCustomRecipe(event) {
+    event.preventDefault();
+    const lines = (text) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+    const body = {
+      title: recipeEditor.title.trim(),
+      servings: recipeEditor.servings.trim(),
+      ingredients: lines(recipeEditor.ingredients),
+      instructions: lines(recipeEditor.instructions),
+    };
+    if (!body.title) return setRecipeEditorError("Give the recipe a name.");
+    if (!body.ingredients.length) return setRecipeEditorError("Add at least one ingredient.");
+    setRecipeEditorError("");
+    setIsSavingRecipe(true);
+    try {
+      const isEdit = recipeEditor.id !== null;
+      const response = await apiFetch(isEdit ? `/api/recipes/custom/${recipeEditor.id}` : "/api/recipes/custom", {
+        method: isEdit ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "Check the recipe: a line may be too long.");
+      }
+      setSavedRecipes((current) => [
+        data.saved_recipe,
+        ...current.filter((recipe) => recipe.id !== data.saved_recipe.id),
+      ]);
+      setRecipeEditor(null);
+    } catch (requestError) {
+      setRecipeEditorError(requestError.message || "Could not save the recipe.");
+    } finally {
+      setIsSavingRecipe(false);
     }
   }
 
@@ -548,7 +607,7 @@ export default function App() {
     setKrogerSettingsNotice("");
     setIsSavingKrogerSettings(true);
     try {
-      const response = await fetch("/api/settings/kroger", {
+      const response = await apiFetch("/api/settings/kroger", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ client_id: krogerClientId.trim(), client_secret: krogerClientSecret }),
@@ -571,7 +630,7 @@ export default function App() {
     setKrogerSettingsNotice("");
     setIsSavingKrogerSettings(true);
     try {
-      const response = await fetch("/api/settings/kroger", { method: "DELETE" });
+      const response = await apiFetch("/api/settings/kroger", { method: "DELETE" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Credentials could not be cleared.");
       setKrogerConfigured(data.configured);
@@ -586,7 +645,7 @@ export default function App() {
   }
 
   function saveStorePreference(store) {
-    fetch("/api/preferences/store", {
+    apiFetch("/api/preferences/store", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: store.id, name: store.name }),
@@ -597,7 +656,7 @@ export default function App() {
 
   async function loadStorePreference() {
     try {
-      const response = await fetch("/api/preferences/store");
+      const response = await apiFetch("/api/preferences/store");
       const data = await response.json();
       if (!response.ok) return;
       if (data.store?.id) {
@@ -614,7 +673,7 @@ export default function App() {
 
   async function loadAccountStatus() {
     try {
-      const response = await fetch("/api/kroger/account");
+      const response = await apiFetch("/api/kroger/account");
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Account status could not be loaded.");
       setAccountConnected(data.connected);
@@ -629,9 +688,17 @@ export default function App() {
     setAccountError("");
     setAccountNotice("");
     setCartError("");
+    if (IS_REMOTE_CLIENT) {
+      // Kroger redirects to the localhost callback, which only the PC can reach.
+      // The link is stored on the backend, so connecting on the PC covers this device too.
+      const message = "Connect your Dillons account from the app on your computer; this phone will use that connection.";
+      if (activeTab === "settings") setAccountError(message);
+      else setCartError(message);
+      return;
+    }
     setIsConnectingAccount(true);
     try {
-      const response = await fetch("/api/kroger/account/connect", {
+      const response = await apiFetch("/api/kroger/account/connect", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ return_to: window.location.origin }),
@@ -657,7 +724,7 @@ export default function App() {
     setAccountNotice("");
     setIsConnectingAccount(true);
     try {
-      const response = await fetch("/api/kroger/account", { method: "DELETE" });
+      const response = await apiFetch("/api/kroger/account", { method: "DELETE" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Could not disconnect the account.");
       setAccountConnected(data.connected);
@@ -695,8 +762,8 @@ export default function App() {
   const unmatchedProductCount = results ? results.length - removedResultCount - matchedProductCount : 0;
   const estimatedListTotal = results?.reduce((total, result) => {
     if (!result.product || result.removed) return total;
-    const itemCost = Number(itemCost(result));
-    return Number.isFinite(itemCost) ? total + itemCost : total;
+    const cost = Number(itemCost(result));
+    return Number.isFinite(cost) ? total + cost : total;
   }, 0) ?? 0;
   const cartItems = cartLines(results || []);
   const matchedWithoutUpc = matchedProductCount - cartItems.length;
@@ -1233,7 +1300,11 @@ export default function App() {
               ) : <p className="meal-empty">No meals added yet.</p>}
 
               <fieldset className="recipe-source-picker">
-                <legend>CHECK THESE SITES</legend>
+                <legend>CHECK THESE SOURCES</legend>
+                <label>
+                  <input type="checkbox" checked={recipeSources.includes("custom")} onChange={() => toggleRecipeSource("custom")} />
+                  <span>Your recipes</span>
+                </label>
                 <label>
                   <input type="checkbox" checked={recipeSources.includes("themealdb")} onChange={() => toggleRecipeSource("themealdb")} />
                   <span>TheMealDB</span>
@@ -1253,7 +1324,7 @@ export default function App() {
               </fieldset>
               <button className="recipe-search-button" type="button" onClick={checkRecipes} disabled={isCheckingRecipes || !mealIdeas.length || !recipeSources.length}>
                 {isCheckingRecipes ? <LoaderCircle className="spin" size={18} /> : <Search size={18} />}
-                <span>{isCheckingRecipes ? "Checking sites" : "Check recipe sites"}</span>
+                <span>{isCheckingRecipes ? "Checking recipes" : "Check recipes"}</span>
               </button>
               {recipeError && <p className="store-error" role="alert">{recipeError}</p>}
               {recipeNotice && <p className="recipe-notice" role="status">{recipeNotice}</p>}
@@ -1278,8 +1349,10 @@ export default function App() {
                           {source.recipes.length ? (
                             <ul className="recipe-match-list">
                               {source.recipes.map((recipe) => (
-                                <li className="recipe-match" key={recipe.url}>
-                                  <a href={recipe.url} target="_blank" rel="noreferrer">{recipe.title}<ExternalLink size={13} /></a>
+                                <li className="recipe-match" key={recipe.id || recipe.url}>
+                                  {recipe.url
+                                    ? <a href={recipe.url} target="_blank" rel="noreferrer">{recipe.title}<ExternalLink size={13} /></a>
+                                    : <span className="recipe-match-title">{recipe.title}</span>}
                                   <button
                                     className="import-recipe-button"
                                     type="button"
@@ -1316,8 +1389,64 @@ export default function App() {
                 <p className="panel-kicker">YOUR COOKBOOK</p>
                 <h2>Saved recipes</h2>
               </div>
-              <span className="item-count">{String(savedRecipes.length).padStart(2, "0")}</span>
+              <div className="saved-recipes-actions">
+                {!recipeEditor && (
+                  <button className="alternative-trigger" type="button" onClick={() => openRecipeEditor()}>
+                    <Plus size={14} /><span>Add your own</span>
+                  </button>
+                )}
+                <span className="item-count">{String(savedRecipes.length).padStart(2, "0")}</span>
+              </div>
             </div>
+
+            {recipeEditor && (
+              <form className="credential-form recipe-editor" onSubmit={saveCustomRecipe}>
+                <h3>{recipeEditor.id !== null ? "Edit recipe" : "Add your own recipe"}</h3>
+                <label htmlFor="custom-recipe-title">Name</label>
+                <input
+                  id="custom-recipe-title"
+                  value={recipeEditor.title}
+                  maxLength={200}
+                  placeholder="Grandma's chili"
+                  onChange={(event) => updateRecipeEditor("title", event.target.value)}
+                  autoFocus
+                />
+                <label htmlFor="custom-recipe-servings">Servings <span>(optional)</span></label>
+                <input
+                  id="custom-recipe-servings"
+                  value={recipeEditor.servings}
+                  maxLength={60}
+                  placeholder="4"
+                  onChange={(event) => updateRecipeEditor("servings", event.target.value)}
+                />
+                <label htmlFor="custom-recipe-ingredients">Ingredients <span>(one per line, amount first)</span></label>
+                <textarea
+                  id="custom-recipe-ingredients"
+                  rows={8}
+                  value={recipeEditor.ingredients}
+                  placeholder={"2 lbs ground beef\n1 15-ounce can kidney beans, drained\n1 onion, diced\nsalt"}
+                  onChange={(event) => updateRecipeEditor("ingredients", event.target.value)}
+                />
+                <label htmlFor="custom-recipe-instructions">Instructions <span>(optional, one step per line)</span></label>
+                <textarea
+                  id="custom-recipe-instructions"
+                  rows={6}
+                  value={recipeEditor.instructions}
+                  placeholder={"Brown the beef with the onion.\nAdd the beans and simmer for 1 hour."}
+                  onChange={(event) => updateRecipeEditor("instructions", event.target.value)}
+                />
+                {recipeEditorError && <p className="store-error" role="alert">{recipeEditorError}</p>}
+                <div className="credential-actions">
+                  <button className="recipe-search-button" type="submit" disabled={isSavingRecipe}>
+                    {isSavingRecipe ? <LoaderCircle className="spin" size={16} /> : null}
+                    <span>{isSavingRecipe ? "Saving" : recipeEditor.id !== null ? "Save changes" : "Save recipe"}</span>
+                  </button>
+                  <button className="text-link-button" type="button" disabled={isSavingRecipe} onClick={() => setRecipeEditor(null)}>
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
 
             {savedRecipesError && <p className="store-error" role="alert">{savedRecipesError}</p>}
             {isLoadingSavedRecipes ? (
@@ -1338,22 +1467,37 @@ export default function App() {
                           ].filter(Boolean).join(" · ")}
                         </p>
                       </div>
-                      <button
-                        className="icon-button remove-button"
-                        type="button"
-                        title={`Remove ${recipe.title} from saved recipes`}
-                        aria-label={`Remove ${recipe.title} from saved recipes`}
-                        onClick={() => removeSavedRecipe(recipe.id)}
-                      >
-                        <Trash2 size={16} />
-                      </button>
+                      <div className="saved-recipe-buttons">
+                        {recipe.source === "custom" && (
+                          <button
+                            className="icon-button remove-button"
+                            type="button"
+                            title={`Edit ${recipe.title}`}
+                            aria-label={`Edit ${recipe.title}`}
+                            onClick={() => openRecipeEditor(recipe)}
+                          >
+                            <Pencil size={15} />
+                          </button>
+                        )}
+                        <button
+                          className="icon-button remove-button"
+                          type="button"
+                          title={`Remove ${recipe.title} from saved recipes`}
+                          aria-label={`Remove ${recipe.title} from saved recipes`}
+                          onClick={() => removeSavedRecipe(recipe.id)}
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      </div>
                     </div>
                     <details className="saved-recipe-details">
                       <summary>Open recipe for cooking</summary>
                       <div className="recipe-toolbar">
-                        <a className="saved-source-link" href={recipe.url} target="_blank" rel="noreferrer">
-                          View original recipe <ExternalLink size={13} />
-                        </a>
+                        {recipe.url ? (
+                          <a className="saved-source-link" href={recipe.url} target="_blank" rel="noreferrer">
+                            View original recipe <ExternalLink size={13} />
+                          </a>
+                        ) : <span />}
                         <div className="scale-picker" role="group" aria-label={`Scale ${recipe.title}`}>
                           {SCALE_OPTIONS.map((factor) => (
                             <button
@@ -1371,8 +1515,8 @@ export default function App() {
                       <p className="recipe-servings">
                         {recipe.servings
                           ? `Makes ${scaleServings(recipe.servings, recipeScales[recipe.id] || 1)}${(recipeScales[recipe.id] || 1) > 1 ? ` (${recipeScales[recipe.id]}× of ${recipe.servings})` : ""}`
-                          : "Servings not listed by the source."}
-                        {!recipe.servings && recipe.source !== "themealdb" && (
+                          : recipe.source === "custom" ? "Servings not set." : "Servings not listed by the source."}
+                        {!recipe.servings && recipe.source !== "themealdb" && recipe.source !== "custom" && (
                           <button type="button" className="text-link-button" disabled={refreshingRecipeId === recipe.id} onClick={() => refreshSavedRecipe(recipe.id)}>
                             {refreshingRecipeId === recipe.id ? "Loading…" : "Load from source"}
                           </button>
@@ -1395,6 +1539,8 @@ export default function App() {
                             <ol>
                               {recipe.instructions.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}
                             </ol>
+                          ) : recipe.source === "custom" ? (
+                            <p className="source-no-match">No instructions added. Use the pencil to add some.</p>
                           ) : (
                             <div className="instructions-missing">
                               <p className="source-no-match">Instructions weren't saved with this recipe.</p>
@@ -1419,8 +1565,15 @@ export default function App() {
               <div className="saved-recipes-empty">
                 <span className="empty-icon"><ShoppingBasket size={25} strokeWidth={1.5} /></span>
                 <h3>No saved recipes yet</h3>
-                <p>Use “Add ingredients” on a recipe match to save it here for cooking.</p>
-                <button className="recipe-search-button" type="button" onClick={() => setActiveTab("shopping")}>Find recipes</button>
+                <p>Use “Add ingredients” on a recipe match to save it here for cooking, or add one of your own.</p>
+                <div className="saved-recipes-actions">
+                  <button className="recipe-search-button" type="button" onClick={() => setActiveTab("shopping")}>Find recipes</button>
+                  {!recipeEditor && (
+                    <button className="alternative-trigger" type="button" onClick={() => openRecipeEditor()}>
+                      <Plus size={14} /><span>Add your own</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </section>

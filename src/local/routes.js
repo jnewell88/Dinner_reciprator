@@ -3,6 +3,16 @@
 // errors as { detail: "..." }. Routes not listed here still go to the network backend.
 
 import { getDatabase } from "./database.js";
+import { SourceUnavailableError } from "./http.js";
+import { KrogerAuthenticationError, KrogerClient } from "./kroger.js";
+import {
+  alternativeSearchTerms,
+  ingredientLabel,
+  parseProductFilters,
+  productSearchTerm,
+  searchIngredientProducts,
+  serializeProduct,
+} from "./products.js";
 import { HttpError } from "./errors.js";
 import {
   RECIPE_SOURCES,
@@ -12,6 +22,7 @@ import {
 } from "./recipeSources.js";
 import {
   collapseWhitespace,
+  isGenericPantrySeasoning,
   normalizeRecipeYield,
   parseIngredientLine,
   searchTokens,
@@ -326,6 +337,138 @@ async function importRecipe(body) {
   };
 }
 
+// --- Kroger stores and products ---
+
+// Mirrors raise_kroger_http_error() in api.py.
+function krogerHttpError(error, action) {
+  if (error instanceof SecureCredentialError) return new HttpError(503, error.message);
+  if (error instanceof KrogerAuthenticationError) return new HttpError(502, error.message);
+  if (error instanceof SourceUnavailableError) {
+    return new HttpError(502, `Kroger could not complete the ${action}. Check the store and try again.`);
+  }
+  return error;
+}
+
+function requireStoreId(body) {
+  return requireString(body, "store_id", { min: 1, max: 20, label: "store" }).trim();
+}
+
+async function searchStores(body) {
+  const zipCode = requireString(body, "zip_code", { min: 5, max: 10, label: "ZIP code" }).trim();
+  if (!/^(?:\d{5}|\d{9}|\d{5}-\d{4})$/.test(zipCode)) throw new HttpError(422, "Enter a valid US ZIP code.");
+  let locations;
+  try {
+    locations = await new KrogerClient().searchLocations({ zipCode, limit: 10 });
+  } catch (error) {
+    if (error instanceof SourceUnavailableError) {
+      throw new HttpError(502, "Kroger could not find stores right now. Check your ZIP code and try again.");
+    }
+    throw krogerHttpError(error, "store search");
+  }
+  return {
+    stores: locations.map((location) => {
+      const address = location.address || {};
+      return {
+        id: location.locationId ?? null,
+        name: location.name || location.chain || null,
+        chain: location.chain ?? null,
+        address: address.addressLine1 ?? null,
+        city: address.city ?? null,
+        state: address.state ?? null,
+        zip_code: address.zipCode ?? null,
+      };
+    }),
+  };
+}
+
+function shoppingIngredients(body) {
+  const ingredients = body?.ingredients;
+  const validValue = (value) => value === null || ["string", "boolean"].includes(typeof value);
+  if (
+    !Array.isArray(ingredients) || ingredients.length < 1 || ingredients.length > 30 ||
+    ingredients.some((item) => !item || typeof item !== "object" || Array.isArray(item) || !Object.values(item).every(validValue))
+  ) {
+    throw new HttpError(422, "Invalid ingredients.");
+  }
+  return ingredients;
+}
+
+const textField = (value) => (typeof value === "string" ? value.trim() : "");
+
+async function searchProducts(body) {
+  const ingredients = shoppingIngredients(body);
+  const storeId = requireStoreId(body);
+  const filters = parseProductFilters(body);
+  const skipPantrySeasonings = body.skip_pantry_seasonings ?? false;
+  if (typeof skipPantrySeasonings !== "boolean") throw new HttpError(422, "Invalid skip_pantry_seasonings.");
+
+  const client = new KrogerClient();
+  try {
+    await client.authenticate();
+    const rows = ingredients
+      .map((ingredient) => ({ name: textField(ingredient.name), amount: textField(ingredient.amount), restock: ingredient.restock === true }))
+      .filter((row) => row.name);
+    const results = await mapWithLimit(rows, 4, async ({ name, amount, restock }) => {
+      const base = { ingredient: ingredientLabel(name, amount), name, amount };
+      if (skipPantrySeasonings && !restock && isGenericPantrySeasoning(name)) {
+        return { ...base, pantry_skipped: true, organic_filter: null, non_gmo_only: filters.non_gmo_only, product: null };
+      }
+      const [products, organicFilter] = await searchIngredientProducts(client, name, amount, storeId, filters);
+      return {
+        ...base,
+        organic_filter: organicFilter,
+        non_gmo_only: filters.non_gmo_only,
+        product: products.length ? serializeProduct(products[0], amount, name) : null,
+      };
+    });
+    return { results };
+  } catch (error) {
+    throw krogerHttpError(error, "product search");
+  }
+}
+
+async function searchProductAlternatives(body) {
+  const name = requireString(body, "ingredient_name", { min: 1, max: 100, label: "ingredient" }).trim();
+  const amount = (body.amount === undefined ? "" : requireString(body, "amount", { max: 100 })).trim();
+  const storeId = requireStoreId(body);
+  const filters = parseProductFilters(body);
+  const terms = alternativeSearchTerms(name, amount);
+  const canonical = productSearchTerm(name, amount);
+  if (!terms.includes(canonical)) terms.push(canonical);
+
+  const client = new KrogerClient();
+  const alternatives = [];
+  const seen = new Set();
+  let organicFilter = null;
+  try {
+    await client.authenticate();
+    for (const term of terms) {
+      let products;
+      [products, organicFilter] = await searchIngredientProducts(client, name, amount, storeId, filters, {
+        baseTerm: term,
+        limit: 25,
+        relatedTerms: terms,
+      });
+      for (const product of products) {
+        const key = String(product.upc || product.productId || "");
+        if (seen.has(key)) continue;
+        seen.add(key);
+        alternatives.push({ ...serializeProduct(product, amount, name), search_term: term });
+      }
+    }
+  } catch (error) {
+    throw krogerHttpError(error, "alternative search");
+  }
+  // Priced alternatives first, keeping search order otherwise (stable sort).
+  alternatives.sort((left, right) => (left.estimated_cost === null) - (right.estimated_cost === null));
+  return {
+    ingredient: ingredientLabel(name, amount),
+    search_terms: terms,
+    organic_filter: organicFilter,
+    alternatives: alternatives.slice(0, 8),
+  };
+}
+
 // --- Router ---
 
 const ROUTES = [
@@ -341,6 +484,9 @@ const ROUTES = [
   ["POST", /^\/api\/recipes\/saved\/([^/]+)\/refresh$/, refreshSavedRecipe],
   ["POST", /^\/api\/recipes\/search$/, searchRecipes],
   ["POST", /^\/api\/recipes\/import$/, importRecipe],
+  ["POST", /^\/api\/stores$/, searchStores],
+  ["POST", /^\/api\/search$/, searchProducts],
+  ["POST", /^\/api\/search\/alternatives$/, searchProductAlternatives],
 ];
 
 function jsonResponse(status, body) {

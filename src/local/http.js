@@ -6,13 +6,14 @@ export class SourceUnavailableError extends Error {}
 
 const RESPONSE_TYPES = { text: "text", json: "json", bytes: "arraybuffer" };
 
-async function capacitorTransport({ url, params, headers, timeoutMs, responseType }) {
+async function capacitorTransport({ method, url, params, headers, data, timeoutMs, responseType }) {
   const { CapacitorHttp } = await import("@capacitor/core");
   const response = await CapacitorHttp.request({
     url,
-    method: "GET",
+    method,
     params,
     headers,
+    data,
     connectTimeout: timeoutMs,
     readTimeout: timeoutMs,
     responseType: RESPONSE_TYPES[responseType],
@@ -22,7 +23,7 @@ async function capacitorTransport({ url, params, headers, timeoutMs, responseTyp
 
 let transport = capacitorTransport;
 
-// transport({ url, params, headers, timeoutMs, responseType }) -> { status, data }
+// transport({ method, url, params, headers, data, timeoutMs, responseType }) -> { status, data }
 export function setHttpTransport(nextTransport) {
   transport = nextTransport;
 }
@@ -42,21 +43,40 @@ function toBytes(data) {
   throw new SourceUnavailableError("Unexpected binary response.");
 }
 
+export function isSuccess(status) {
+  return status >= 200 && status < 300;
+}
+
 /**
- * GET a URL. responseType: "text" (string), "json" (parsed value) or "bytes" (Uint8Array).
- * Network failures and non-2xx statuses throw SourceUnavailableError, like requests' raise_for_status().
+ * Send a request and return { status, data } for any HTTP status; only network failures throw
+ * (SourceUnavailableError). data is a string body (form-encoded) or a JSON value.
+ * responseType: "text" (string), "json" (parsed value) or "bytes" (Uint8Array); applied to 2xx bodies.
  */
-export async function httpGet(url, { params, headers = {}, timeoutMs = 10000, responseType = "text" } = {}) {
+export async function httpRequest(
+  url,
+  { method = "GET", params, headers = {}, data, timeoutMs = 10000, responseType = "text" } = {},
+) {
   let response;
   try {
-    response = await transport({ url, params, headers, timeoutMs, responseType });
+    response = await transport({ method, url, params, headers, data, timeoutMs, responseType });
   } catch (error) {
     throw new SourceUnavailableError(`Request failed: ${error?.message || "network error"}`);
   }
-  if (!(response.status >= 200 && response.status < 300)) {
-    throw new SourceUnavailableError(`HTTP ${response.status}`);
-  }
-  const { data } = response;
+  if (!isSuccess(response.status)) return { status: response.status, data: response.data };
+  return { status: response.status, data: decodeBody(response.data, responseType) };
+}
+
+/**
+ * GET a URL. Network failures and non-2xx statuses throw SourceUnavailableError, like requests'
+ * raise_for_status().
+ */
+export async function httpGet(url, options = {}) {
+  const response = await httpRequest(url, { ...options, method: "GET" });
+  if (!isSuccess(response.status)) throw new SourceUnavailableError(`HTTP ${response.status}`);
+  return response.data;
+}
+
+function decodeBody(data, responseType) {
   if (responseType === "bytes") return toBytes(data);
   if (responseType === "json") {
     // CapacitorHttp already parses JSON content types; other content types arrive as text.

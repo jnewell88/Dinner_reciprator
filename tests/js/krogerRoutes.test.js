@@ -1,0 +1,217 @@
+import initSqlJs from "sql.js";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { setDatabaseFactory } from "../../src/local/database.js";
+import { setHttpTransport } from "../../src/local/http.js";
+import { KROGER_BASE_URL, resetKrogerTokenCache } from "../../src/local/kroger.js";
+import { handleLocalRequest } from "../../src/local/routes.js";
+import { KROGER_APP_SETTING, setSecretStoreFactory } from "../../src/local/secrets.js";
+
+let SQL;
+let secretValues;
+let kroger;
+
+function sqlJsAdapter() {
+  const database = new SQL.Database();
+  return {
+    async run(sql, params = []) {
+      database.run(sql, params);
+      return { changes: database.getRowsModified() };
+    },
+    async query(sql, params = []) {
+      const statement = database.prepare(sql);
+      statement.bind(params);
+      const rows = [];
+      while (statement.step()) rows.push(statement.getAsObject());
+      statement.free();
+      return rows;
+    },
+  };
+}
+
+function product(upc, description, size, price, brand = "Kroger") {
+  return { upc, description, brand, items: [{ size, price: { regular: price } }] };
+}
+
+// A fake api.kroger.com: tokens, /products (catalog by exact filter.term) and /locations.
+function fakeKroger() {
+  const state = {
+    catalog: {},
+    locations: [],
+    tokenStatus: 200,
+    tokensIssued: 0,
+    revokedTokens: new Set(),
+    requests: [],
+  };
+  state.transport = async ({ method, url, params, headers, data }) => {
+    state.requests.push({ method, url, params, authorization: headers.Authorization, data });
+    if (url === `${KROGER_BASE_URL}/connect/oauth2/token`) {
+      if (state.tokenStatus !== 200) return { status: state.tokenStatus, data: { error: "invalid_client" } };
+      state.tokensIssued += 1;
+      return { status: 200, data: { access_token: `token-${state.tokensIssued}`, expires_in: 1800 } };
+    }
+    const token = (headers.Authorization || "").replace("Bearer ", "");
+    if (state.revokedTokens.has(token)) return { status: 401, data: "" };
+    if (url === `${KROGER_BASE_URL}/products`) {
+      let found = state.catalog[params["filter.term"]] || [];
+      if (params["filter.brand"]) found = found.filter((entry) => entry.brand === params["filter.brand"]);
+      return { status: 200, data: { data: found } };
+    }
+    if (url === `${KROGER_BASE_URL}/locations`) return { status: 200, data: JSON.stringify({ data: state.locations }) };
+    return { status: 404, data: "" };
+  };
+  return state;
+}
+
+async function request(method, path, body) {
+  const options = { method };
+  if (body !== undefined) options.body = JSON.stringify(body);
+  const response = await handleLocalRequest(path, options);
+  return { status: response.status, data: await response.json() };
+}
+
+beforeAll(async () => {
+  SQL = await initSqlJs();
+});
+
+beforeEach(() => {
+  secretValues = new Map([[KROGER_APP_SETTING, JSON.stringify({ client_id: "app-id", client_secret: "app-secret" })]]);
+  setSecretStoreFactory(async () => ({
+    get: async (key) => secretValues.get(key) ?? null,
+    set: async (key, value) => { secretValues.set(key, value); },
+    remove: async (key) => secretValues.delete(key),
+  }));
+  setDatabaseFactory(async () => sqlJsAdapter());
+  resetKrogerTokenCache();
+  kroger = fakeKroger();
+  setHttpTransport(kroger.transport);
+});
+
+describe("Kroger app token", () => {
+  it("authenticates with HTTP Basic and caches the token", async () => {
+    kroger.catalog.onion = [product("o1", "Yellow Onion", "1 each", 0.89, "")];
+    await request("POST", "/api/search", { store_id: "S1", ingredients: [{ name: "onion", amount: "1" }] });
+    await request("POST", "/api/search", { store_id: "S1", ingredients: [{ name: "onion", amount: "2" }] });
+    const tokenRequests = kroger.requests.filter((entry) => entry.url.endsWith("/token"));
+    expect(tokenRequests).toHaveLength(1);
+    expect(tokenRequests[0].method).toBe("POST");
+    expect(tokenRequests[0].authorization).toBe(`Basic ${btoa("app-id:app-secret")}`);
+    expect(tokenRequests[0].data).toBe("grant_type=client_credentials&scope=product.compact");
+  });
+
+  it("gets a new token once when Kroger rejects the cached one", async () => {
+    kroger.catalog.onion = [product("o1", "Yellow Onion", "1 each", 0.89, "")];
+    await request("POST", "/api/search", { store_id: "S1", ingredients: [{ name: "onion" }] });
+    kroger.revokedTokens.add("token-1");
+    const { status, data } = await request("POST", "/api/search", { store_id: "S1", ingredients: [{ name: "onion" }] });
+    expect(status).toBe(200);
+    expect(data.results[0].product.upc).toBe("o1");
+    expect(kroger.tokensIssued).toBe(2);
+  });
+
+  it("uses new credentials as soon as they are saved", async () => {
+    await request("POST", "/api/search", { store_id: "S1", ingredients: [{ name: "onion" }] });
+    await request("PUT", "/api/settings/kroger", { client_id: "other-id", client_secret: "other-secret" });
+    await request("POST", "/api/search", { store_id: "S1", ingredients: [{ name: "onion" }] });
+    const tokenRequests = kroger.requests.filter((entry) => entry.url.endsWith("/token"));
+    expect(tokenRequests.map((entry) => entry.authorization)).toEqual([
+      `Basic ${btoa("app-id:app-secret")}`,
+      `Basic ${btoa("other-id:other-secret")}`,
+    ]);
+  });
+
+  it("maps credential problems like the PC backend", async () => {
+    kroger.tokenStatus = 401;
+    const rejected = await request("POST", "/api/search", { store_id: "S1", ingredients: [{ name: "onion" }] });
+    expect(rejected).toEqual({
+      status: 502,
+      data: { detail: "Kroger rejected the saved client ID or secret. Check them in Settings." },
+    });
+
+    secretValues.clear();
+    const missing = await request("POST", "/api/stores", { zip_code: "67202" });
+    expect(missing).toEqual({ status: 503, data: { detail: "Kroger credentials are not configured. Add them in Settings." } });
+  });
+
+  it("reports an unreachable Kroger as 502 without leaking details", async () => {
+    setHttpTransport(async () => { throw new Error("socket hang up app-secret"); });
+    const { status, data } = await request("POST", "/api/search", { store_id: "S1", ingredients: [{ name: "onion" }] });
+    expect(status).toBe(502);
+    expect(data.detail).toBe("Kroger could not complete the product search. Check the store and try again.");
+    expect(JSON.stringify(data)).not.toContain("secret");
+  });
+});
+
+describe("POST /api/stores", () => {
+  it("validates the ZIP and maps locations", async () => {
+    kroger.locations = [{
+      locationId: "02400752", name: "Dillons Marketplace", chain: "DILLONS",
+      address: { addressLine1: "123 Main St", city: "Wichita", state: "KS", zipCode: "67202" },
+    }, { locationId: "02400999", chain: "DILLONS" }];
+    expect((await request("POST", "/api/stores", { zip_code: "6720A" })).data).toEqual({ detail: "Enter a valid US ZIP code." });
+    const { data } = await request("POST", "/api/stores", { zip_code: "67202-1234" });
+    expect(data.stores).toEqual([
+      { id: "02400752", name: "Dillons Marketplace", chain: "DILLONS", address: "123 Main St", city: "Wichita", state: "KS", zip_code: "67202" },
+      { id: "02400999", name: "DILLONS", chain: "DILLONS", address: null, city: null, state: null, zip_code: null },
+    ]);
+    const locationRequest = kroger.requests.find((entry) => entry.url.endsWith("/locations"));
+    expect(locationRequest.params).toEqual({ "filter.zipCode.near": "67202-1234", "filter.limit": "10" });
+  });
+});
+
+describe("POST /api/search", () => {
+  it("skips pantry seasonings unless restocking, and keeps ingredient order", async () => {
+    kroger.catalog.onion = [product("o1", "Yellow Onion", "1 each", 1.0, "")];
+    kroger.catalog.salt = [product("s1", "Kroger Iodized Salt", "26 oz", 0.89)];
+    kroger.catalog["pinto beans"] = [product("pb", "Kroger Pinto Beans", "15.5oz", 1.0)];
+    const { data } = await request("POST", "/api/search", {
+      store_id: "S1",
+      skip_pantry_seasonings: true,
+      ingredients: [
+        { name: "salt", amount: "1 tsp" },
+        { name: "onion", amount: "1" },
+        { name: " ", amount: "2" },
+        { name: "pinto beans", amount: "2 15-ounce cans" },
+        { name: "salt", amount: "1 tsp", restock: true },
+        { name: "unobtainium", amount: "1" },
+      ],
+    });
+    expect(data.results.map((row) => [row.ingredient, row.pantry_skipped ?? false, row.product?.upc ?? null])).toEqual([
+      ["1 tsp salt", true, null],
+      ["1 onion", false, "o1"],
+      ["2 15-ounce cans pinto beans", false, "pb"],
+      ["1 tsp salt", false, "s1"],
+      ["1 unobtainium", false, null],
+    ]);
+    expect(data.results[2].product).toMatchObject({ estimated_cost: 2, quantity: 2, purchase_note: "2 packs (15.5oz each)" });
+    const searchedTerms = kroger.requests.filter((entry) => entry.url.endsWith("/products")).map((entry) => entry.params["filter.term"]);
+    expect(searchedTerms.sort()).toEqual(["onion", "pinto beans", "salt", "unobtainium"]);
+  });
+
+  it("validates the request", async () => {
+    expect((await request("POST", "/api/search", { store_id: "S1", ingredients: [] })).status).toBe(422);
+    expect((await request("POST", "/api/search", { store_id: "", ingredients: [{ name: "x" }] })).status).toBe(422);
+    expect((await request("POST", "/api/search", { store_id: "S1", ingredients: [{ name: ["x"] }] })).status).toBe(422);
+    expect((await request("POST", "/api/search", {
+      store_id: "S1", ingredients: [{ name: "x" }], max_package_price: 0,
+    })).status).toBe(422);
+  });
+});
+
+describe("POST /api/search/alternatives", () => {
+  it("tries alternative terms, dedupes by UPC, and lists priced products first", async () => {
+    const breasts = product("c1", "Boneless Skinless Chicken Breasts", "1 lb", 5.0);
+    kroger.catalog["chicken breasts"] = [breasts, { upc: "c2", description: "Chicken Breasts Unpriced", brand: "Kroger", items: [] }];
+    kroger.catalog["boneless skinless chicken breasts"] = [breasts];
+    const { status, data } = await request("POST", "/api/search/alternatives", {
+      store_id: "S1", ingredient_name: "shredded chicken", amount: "1 lb",
+    });
+    expect(status).toBe(200);
+    expect(data.ingredient).toBe("1 lb shredded chicken");
+    // alternative_search_terms("shredded chicken", "1 lb") plus the canonical term, as on the PC.
+    expect(data.search_terms).toEqual(["chicken breasts", "boneless skinless chicken breasts"]);
+    expect(data.alternatives.map((alt) => [alt.upc, alt.search_term, alt.estimated_cost])).toEqual([
+      ["c1", "chicken breasts", 5],
+      ["c2", "chicken breasts", null],
+    ]);
+  });
+});

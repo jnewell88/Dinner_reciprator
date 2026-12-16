@@ -57,7 +57,7 @@ beforeEach(() => {
 
 describe("routing", () => {
   it("leaves routes that are not ported to the network backend", async () => {
-    expect(await handleLocalRequest("/api/search", { method: "POST", body: "{}" })).toBeNull();
+    expect(await handleLocalRequest("/api/cart/add", { method: "POST", body: "{}" })).toBeNull();
     expect(await handleLocalRequest("/api/plan", { method: "POST", body: "{}" })).toBeNull();
     expect(await handleLocalRequest("/api/settings/kroger", { method: "POST" })).toBeNull();
   });

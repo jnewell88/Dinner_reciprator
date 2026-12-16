@@ -90,6 +90,19 @@ The React app currently includes shopping-list/product matching, quantity-aware 
 - Dillons account linking cannot run from the phone (the Kroger redirect is localhost). Shopper tokens are server-side, so connecting on the PC covers the phone; the app shows that message instead (`IS_REMOTE_CLIENT`).
 - Phone layout: at <=760px the tab strip scrolls horizontally and Meal Plan rows put servings under the title.
 
+## On-Device Backend (Android, in progress)
+
+Goal: the Android app works without the PC. The FastAPI routes are being ported to JS in `src/local/`, one layer at a time: storage + credentials (done), recipe search/import, Kroger product pipeline, Meal Plan + cart, Dillons OAuth last (Kroger accepted the `com.supperrun.app://callback` redirect URI; not yet exercised).
+
+- `apiFetch()` sends a request to `handleLocalRequest()` (`src/local/routes.js`) when `USES_LOCAL_BACKEND` is true: build flag `VITE_LOCAL_BACKEND=1` **and** `Capacitor.isNativePlatform()`. Routes not in its `ROUTES` table fall through to `API_BASE`. The flag stays off for real builds until every route is ported, because saved recipes on the phone would be invisible to server routes (plan, import, refresh) and vice versa. Without the flag Vite drops the local code from the bundle.
+- Local handlers mirror the api.py route of the same path: same status codes, JSON shapes, and `{detail}` errors; credential-store failures are 503; unexpected errors return a generic 500 and are not echoed.
+- Ported so far: `/api/settings/kroger` (GET/PUT/DELETE), `/api/preferences/store` (GET/PUT), `GET /api/recipes/saved`, `POST/PUT /api/recipes/custom`, `DELETE /api/recipes/saved/{id}`.
+- `src/local/database.js`: `@capacitor-community/sqlite` (6.x, DB name `supperrun`) behind a `run/query` adapter; `SCHEMA` mirrors `saved_recipes` and `preferences` in `src/database.py` (keep in sync). No `encrypted_settings` table on the phone.
+- `src/local/secrets.js`: Kroger app credentials and shopper tokens in `@aparajita/capacitor-secure-storage` (Android Keystore), keys `kroger` / `kroger_account` with prefix `supperrun_`. Its web fallback is localStorage, so the store refuses to run outside the native app.
+- `src/local/recipeText.js` ports `format_recipe_amount()`, `normalize_recipe_yield()`, `parse_budget_bytes_ingredient()` (as `parseIngredientLine`). Keep in sync with api.py; `tests/js/recipeText.test.js` fixtures were generated from the Python versions.
+- JS tests: `npm run test:js` (vitest 2, Node 18; `tests/js/`, sql.js stands in for the SQLite plugin, an in-memory map for secure storage). Config is the `test` block in `vite.config.js`.
+- Test build: `VITE_LOCAL_BACKEND=1 VITE_API_BASE=https://<host>.<tailnet>.ts.net npm run android:apk`.
+
 ## Next Checks and Known Gaps
 
 Verified 2026-11-08: secure credential save/load/clear against the real Secret Service keyring with dummy values (ciphertext only, 0600/0700 perms, test key removed). Settings GET/PUT/DELETE never echo secrets. Product and store search return 503 without credentials, and recipe search works without them.

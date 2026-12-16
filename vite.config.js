@@ -8,4 +8,9 @@ export default defineConfig({
       "/api": "http://127.0.0.1:8000",
     },
   },
+  test: {
+    include: ["tests/js/**/*.test.js"],
+    setupFiles: ["tests/js/setup.js"],
+    environment: "node",
+  },
 });

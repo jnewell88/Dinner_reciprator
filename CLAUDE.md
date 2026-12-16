@@ -109,6 +109,7 @@ Goal: the Android app works without the PC. The FastAPI routes are being ported 
 - `src/local/recipeText.js` ports `format_recipe_amount()`, `normalize_recipe_yield()`, `parse_budget_bytes_ingredient()` (as `parseIngredientLine`). Keep in sync with api.py; `tests/js/recipeText.test.js` fixtures were generated from the Python versions.
 - JS tests: `npm run test:js` (vitest 2, Node 18; `tests/js/`, sql.js stands in for the SQLite plugin, an in-memory map for secure storage). Config is the `test` block in `vite.config.js`.
 - Test build: `VITE_LOCAL_BACKEND=1 VITE_API_BASE=https://<host>.<tailnet>.ts.net npm run android:apk`.
+- Remaining before the PC is not needed (status 2026-12-16, last commit `029b3a7`): (1) Meal Plan `/api/plan`: port `scale_amount()` faithfully (`src/scaling.js` formats quantities differently from `format_recipe_amount()`), plus `plan_items()` and `combine_plan_amounts()`; (2) Dillons OAuth + `/api/cart/add` via the `com.supperrun.app://callback` redirect (accepted by Kroger 2026-12-15; needs an Android intent filter, shopper tokens via `saveKrogerAccountTokens()`); (3) one-time transfer of the PC's saved recipes and store preference to the phone; (4) make the local backend the default and drop the `VITE_API_BASE` requirement in `scripts/build-android.sh`. Nothing has run on a real device yet.
 
 ## Next Checks and Known Gaps
 

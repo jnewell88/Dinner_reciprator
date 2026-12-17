@@ -215,3 +215,65 @@ describe("POST /api/search/alternatives", () => {
     ]);
   });
 });
+
+describe("POST /api/plan", () => {
+  async function saveRecipe(title, ingredients, servings) {
+    const { data } = await request("POST", "/api/recipes/custom", { title, ingredients, servings });
+    return data.saved_recipe.id;
+  }
+
+  // Same scenario as the parity check against api.build_meal_plan (identical JSON on 2026-12-17).
+  async function planScenario() {
+    kroger.catalog["ground beef"] = [product("b", "Ground Beef 80/20", "1 lb", 5.0)];
+    kroger.catalog["pinto beans"] = [product("pb", "Kroger Pinto Beans", "15.5 oz", 1.0)];
+    kroger.catalog["shredded cheddar cheese"] = [product("ch", "Kroger Shredded Sharp Cheddar Cheese", "8 oz", 2.49)];
+    const chili = await saveRecipe("Chili", [
+      "1 lb ground beef", "1 onion, diced", "1 tsp kosher salt", "2 15-ounce cans pinto beans", "1/3 cup water",
+    ], "4-6");
+    const tacos = await saveRecipe("Tacos", ["8 oz ground beef", "1 diced onion", "1 1/2 cups shredded cheddar cheese"], "");
+    return { chili, tacos };
+  }
+
+  it("scales, merges meals, and splits matched, unmatched and skipped seasonings", async () => {
+    const { chili, tacos } = await planScenario();
+    const { status, data } = await request("POST", "/api/plan", {
+      store_id: "S1", recipe_ids: [tacos, chili], recipe_scales: { [chili]: 2, [tacos]: 1 },
+    });
+    expect(status).toBe(200);
+    expect(data.meals).toEqual([
+      { id: chili, title: "Chili (×2)", scale: 2, servings: "8-12 servings" },
+      { id: tacos, title: "Tacos", scale: 1, servings: "" },
+    ]);
+    const beef = data.matched.find((row) => row.name === "ground beef");
+    expect(beef).toMatchObject({
+      meals: ["Chili (×2)", "Tacos"], amount: "1134 g", amount_text: "2 lb + 8 oz", organic_filter: null,
+    });
+    expect(beef.product).toMatchObject({ upc: "b", quantity: 3, estimated_cost: 15 });
+    expect(data.matched.find((row) => row.name === "pinto beans")).toMatchObject({ amount: "4 15-ounce cans" });
+    expect(data.unmatched.map((row) => [row.ingredient, row.meals])).toEqual([
+      ["2 + 1 onion, diced", ["Chili (×2)", "Tacos"]],
+      ["2/3 cup water", ["Chili (×2)"]],
+    ]);
+    expect(data.skipped_seasonings.map((row) => row.ingredient)).toEqual(["2 tsp kosher salt"]);
+    // Cheddar in cups can't be compared with an 8 oz bag, so one package is costed.
+    expect(data.estimated_total).toBe(21.49);
+  });
+
+  it("validates the request and reports missing recipes and credentials", async () => {
+    const { chili } = await planScenario();
+    const bad = [
+      { store_id: "S1", recipe_ids: [] },
+      { store_id: "S1", recipe_ids: Array.from({ length: 15 }, (_, index) => index + 1) },
+      { store_id: "S1", recipe_ids: ["one"] },
+      { store_id: "S1", recipe_ids: [chili], recipe_scales: { [chili]: 5 } },
+      { store_id: "S1", recipe_ids: [chili], recipe_scales: { x: 2 } },
+      { store_id: "", recipe_ids: [chili] },
+      { store_id: "S1", recipe_ids: [chili], skip_pantry_seasonings: "yes" },
+    ];
+    for (const body of bad) expect((await request("POST", "/api/plan", body)).status).toBe(422);
+    expect(await request("POST", "/api/plan", { store_id: "S1", recipe_ids: [999] }))
+      .toEqual({ status: 404, data: { detail: "None of the selected recipes were found." } });
+    secretValues.clear();
+    expect((await request("POST", "/api/plan", { store_id: "S1", recipe_ids: [chili] })).status).toBe(503);
+  });
+});

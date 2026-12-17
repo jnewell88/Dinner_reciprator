@@ -14,6 +14,7 @@ import {
   serializeProduct,
 } from "./products.js";
 import { HttpError } from "./errors.js";
+import { planItems, pyRound, scaleAmount, scaleServings } from "./plan.js";
 import {
   RECIPE_SOURCES,
   importRecipeIngredients,
@@ -469,6 +470,97 @@ async function searchProductAlternatives(body) {
   };
 }
 
+// --- Meal plan ---
+
+const PLAN_SCALES = new Set([1, 2, 3, 4]);
+
+// Mirrors MealPlanRequest validation in api.py.
+function mealPlanRequest(body) {
+  const recipeIds = body?.recipe_ids;
+  if (
+    !Array.isArray(recipeIds) || recipeIds.length < 1 || recipeIds.length > 14 ||
+    !recipeIds.every(Number.isInteger)
+  ) {
+    throw new HttpError(422, "Invalid recipe_ids.");
+  }
+  const rawScales = body.recipe_scales ?? {};
+  if (!rawScales || typeof rawScales !== "object" || Array.isArray(rawScales)) {
+    throw new HttpError(422, "Invalid recipe_scales.");
+  }
+  const scales = new Map();
+  for (const [key, value] of Object.entries(rawScales)) {
+    if (!/^[+-]?\d+$/.test(key.trim()) || !PLAN_SCALES.has(value)) throw new HttpError(422, "Invalid recipe_scales.");
+    scales.set(Number(key), value);
+  }
+  const storeId = requireStoreId(body);
+  const filters = parseProductFilters(body);
+  const skipPantrySeasonings = body.skip_pantry_seasonings ?? true;
+  if (typeof skipPantrySeasonings !== "boolean") throw new HttpError(422, "Invalid skip_pantry_seasonings.");
+  return { recipeIds, scales, storeId, filters, skipPantrySeasonings };
+}
+
+async function loadSavedRecipes(recipeIds) {
+  const database = await getDatabase();
+  const placeholders = recipeIds.map(() => "?").join(",");
+  const rows = await database.query(`SELECT * FROM saved_recipes WHERE id IN (${placeholders})`, recipeIds);
+  return rows.map(serializeSavedRecipe);
+}
+
+async function buildMealPlan(body) {
+  const { recipeIds, scales, storeId, filters, skipPantrySeasonings } = mealPlanRequest(body);
+  const recipes = await loadSavedRecipes(recipeIds);
+  if (!recipes.length) throw new HttpError(404, "None of the selected recipes were found.");
+  for (const recipe of recipes) {
+    const factor = scales.get(recipe.id) ?? 1;
+    recipe.scale = factor;
+    if (factor !== 1) {
+      recipe.ingredients = recipe.ingredients.map((ingredient) => ({
+        ...ingredient,
+        amount: scaleAmount(String(ingredient.amount || ""), factor),
+      }));
+      recipe.title = `${recipe.title} (×${factor})`;
+    }
+  }
+
+  const [items, skipped] = planItems(recipes, skipPantrySeasonings);
+  if (items.length > 120) throw new HttpError(422, "Too many ingredients; select fewer meals.");
+
+  const client = new KrogerClient();
+  let results;
+  try {
+    await client.authenticate();
+    results = await mapWithLimit(items, 4, async (item) => {
+      const [products, organicFilter] = await searchIngredientProducts(client, item.name, item.amount, storeId, filters);
+      return {
+        ...item,
+        organic_filter: organicFilter,
+        product: products.length ? serializeProduct(products[0], item.amount, item.name) : null,
+      };
+    });
+  } catch (error) {
+    throw krogerHttpError(error, "meal plan search");
+  }
+
+  const matched = results.filter((result) => result.product);
+  const unmatched = results.filter((result) => !result.product);
+  const total = matched.reduce(
+    (sum, result) => sum + (result.product.estimated_cost || result.product.price || 0),
+    0,
+  );
+  return {
+    meals: recipes.map((recipe) => ({
+      id: recipe.id,
+      title: recipe.title,
+      scale: recipe.scale,
+      servings: scaleServings(recipe.servings || "", recipe.scale),
+    })),
+    matched,
+    unmatched,
+    skipped_seasonings: skipped,
+    estimated_total: pyRound(total, 2),
+  };
+}
+
 // --- Router ---
 
 const ROUTES = [
@@ -487,6 +579,7 @@ const ROUTES = [
   ["POST", /^\/api\/stores$/, searchStores],
   ["POST", /^\/api\/search$/, searchProducts],
   ["POST", /^\/api\/search\/alternatives$/, searchProductAlternatives],
+  ["POST", /^\/api\/plan$/, buildMealPlan],
 ];
 
 function jsonResponse(status, body) {

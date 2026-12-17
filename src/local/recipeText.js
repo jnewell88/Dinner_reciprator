@@ -49,16 +49,22 @@ function decimalToFraction(text) {
   numerator /= divisor;
   denominator /= divisor;
 
-  const value = Number(text);
+  // Exact rational arithmetic, like Fraction: float math misjudges the 0.001 limit
+  // (7 - 6.999 is 0.0010000000000003 in floats but exactly 1/1000).
   let best = null;
-  for (let q = 1; q <= 16; q += 1) {
-    const p = Math.round(value * q);
-    const error = Math.abs(p / q - value);
-    if (best === null || error < best.error) best = { p, q, error };
+  for (let q = 1n; q <= 16n; q += 1n) {
+    const p = (2n * numerator * q + denominator) / (2n * denominator); // nearest integer to value * q
+    let errorNumerator = p * denominator - numerator * q;
+    if (errorNumerator < 0n) errorNumerator = -errorNumerator;
+    const errorDenominator = q * denominator;
+    if (best === null || errorNumerator * best.errorDenominator < best.errorNumerator * errorDenominator) {
+      best = { p, q, errorNumerator, errorDenominator };
+    }
   }
-  if (best.error <= 0.001) {
-    const divisor16 = Number(gcd(BigInt(best.p), BigInt(best.q)));
-    return [BigInt(best.p / divisor16), BigInt(best.q / divisor16)];
+  // float(error) <= 0.001, as in Python; one division of exact integers is correctly rounded.
+  if (Number(best.errorNumerator) / Number(best.errorDenominator) <= 0.001) {
+    const divisor16 = gcd(best.p, best.q);
+    return [best.p / divisor16, best.q / divisor16];
   }
   return [numerator, denominator];
 }

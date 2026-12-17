@@ -57,8 +57,9 @@ beforeEach(() => {
 
 describe("routing", () => {
   it("leaves routes that are not ported to the network backend", async () => {
-    expect(await handleLocalRequest("/api/cart/add", { method: "POST", body: "{}" })).toBeNull();
-    expect(await handleLocalRequest("/api/kroger/account", { method: "GET" })).toBeNull();
+    // The PC's browser callback is a GET redirect; the phone finishes sign-in with POST.
+    expect(await handleLocalRequest("/api/kroger/callback?state=x&code=y", { method: "GET" })).toBeNull();
+    expect(await handleLocalRequest("/api/unknown", { method: "POST", body: "{}" })).toBeNull();
     expect(await handleLocalRequest("/api/settings/kroger", { method: "POST" })).toBeNull();
   });
 

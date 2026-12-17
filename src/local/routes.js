@@ -6,6 +6,16 @@ import { getDatabase } from "./database.js";
 import { SourceUnavailableError } from "./http.js";
 import { KrogerAuthenticationError, KrogerClient } from "./kroger.js";
 import {
+  KROGER_APP_REDIRECT_URI,
+  KrogerAccountAuthorizationError,
+  accountAccessToken,
+  accountAuthorizationUrl,
+  addItemsToCart,
+  exchangeAccountCode,
+  pkceChallenge,
+  randomUrlSafe,
+} from "./krogerAccount.js";
+import {
   alternativeSearchTerms,
   ingredientLabel,
   parseProductFilters,
@@ -33,8 +43,13 @@ import {
   SecureCredentialError,
   clearKrogerAccountTokens,
   clearKrogerCredentials,
+  clearPendingKrogerSignIn,
+  loadKrogerAccountTokens,
   loadKrogerCredentials,
+  loadPendingKrogerSignIn,
+  saveKrogerAccountTokens,
   saveKrogerCredentials,
+  savePendingKrogerSignIn,
 } from "./secrets.js";
 
 export { HttpError };
@@ -561,6 +576,102 @@ async function buildMealPlan(body) {
   };
 }
 
+// --- Dillons shopper account and cart ---
+
+const ACCOUNT_STATE_TTL_MS = 10 * 60 * 1000;
+
+async function getKrogerAccount() {
+  const tokens = await loadKrogerAccountTokens();
+  return { connected: Boolean(tokens && Object.keys(tokens).length), redirect_uri: KROGER_APP_REDIRECT_URI };
+}
+
+// The PC version takes return_to (the browser page to come back to); the phone always returns
+// to the app through the com.supperrun.app://callback intent filter, so it is ignored here.
+async function connectKrogerAccount() {
+  const state = randomUrlSafe(24);
+  const codeVerifier = randomUrlSafe(48);
+  const authorizeUrl = await accountAuthorizationUrl(state, await pkceChallenge(codeVerifier));
+  // One sign-in at a time on the phone: starting again replaces the previous one.
+  await savePendingKrogerSignIn({ state, code_verifier: codeVerifier, created_at: Date.now() });
+  return { authorize_url: authorizeUrl };
+}
+
+// Phone counterpart of GET /api/kroger/callback: App.jsx posts the parameters of the
+// com.supperrun.app://callback URL and gets the outcome the PC puts in ?kroger_account=.
+async function finishKrogerSignIn(body) {
+  const field = (name) => (typeof body?.[name] === "string" ? body[name] : "");
+  const state = field("state");
+  const code = field("code");
+  const error = field("error");
+  const pending = state ? await loadPendingKrogerSignIn() : null;
+  const expired = new HttpError(400, "This sign-in link expired. Start again from Settings.");
+  // A callback with someone else's state must not cancel the sign-in in progress.
+  if (!pending || typeof pending.state !== "string" || pending.state !== state) throw expired;
+  await clearPendingKrogerSignIn();
+  if (!(Date.now() - Number(pending.created_at) <= ACCOUNT_STATE_TTL_MS)) throw expired;
+
+  if (error || !code) return { kroger_account: error === "access_denied" ? "denied" : "error" };
+  try {
+    await saveKrogerAccountTokens(await exchangeAccountCode(code, pending.code_verifier));
+  } catch (exchangeError) {
+    if (
+      exchangeError instanceof KrogerAccountAuthorizationError ||
+      exchangeError instanceof SecureCredentialError ||
+      exchangeError instanceof SourceUnavailableError
+    ) {
+      return { kroger_account: "error" };
+    }
+    throw exchangeError;
+  }
+  return { kroger_account: "connected" };
+}
+
+async function disconnectKrogerAccount() {
+  await clearKrogerAccountTokens();
+  return { connected: false };
+}
+
+// Mirrors CartAddRequest / CartItem validation in api.py.
+function cartRequest(body) {
+  const items = body?.items;
+  if (!Array.isArray(items) || items.length < 1 || items.length > 100) throw new HttpError(422, "Invalid items.");
+  const modality = body.modality ?? "PICKUP";
+  if (!["PICKUP", "DELIVERY"].includes(modality)) throw new HttpError(422, "Invalid modality.");
+  return items.map((item) => {
+    const quantity = item?.quantity ?? 1;
+    if (
+      !item || typeof item.upc !== "string" || !/^\d{8,14}$/.test(item.upc) ||
+      !Number.isInteger(quantity) || quantity < 1 || quantity > 99
+    ) {
+      throw new HttpError(422, "Invalid items.");
+    }
+    return { upc: item.upc, quantity, modality };
+  });
+}
+
+async function addToCart(body) {
+  const items = cartRequest(body);
+  try {
+    try {
+      await addItemsToCart(await accountAccessToken(), items);
+    } catch (error) {
+      if (!(error instanceof KrogerAccountAuthorizationError)) throw error;
+      // The token may have been revoked early; refresh once before giving up.
+      await addItemsToCart(await accountAccessToken({ forceRefresh: true }), items);
+    }
+  } catch (error) {
+    if (error instanceof KrogerAccountAuthorizationError) {
+      await clearKrogerAccountTokens();
+      throw new HttpError(401, "Dillons rejected your sign-in. Reconnect your account in Settings.");
+    }
+    if (error instanceof SourceUnavailableError) {
+      throw new HttpError(502, "Dillons could not add the items to your cart.");
+    }
+    throw error;
+  }
+  return { added: items.length, packages: items.reduce((sum, item) => sum + item.quantity, 0) };
+}
+
 // --- Router ---
 
 const ROUTES = [
@@ -580,6 +691,11 @@ const ROUTES = [
   ["POST", /^\/api\/search$/, searchProducts],
   ["POST", /^\/api\/search\/alternatives$/, searchProductAlternatives],
   ["POST", /^\/api\/plan$/, buildMealPlan],
+  ["GET", /^\/api\/kroger\/account$/, getKrogerAccount],
+  ["POST", /^\/api\/kroger\/account\/connect$/, connectKrogerAccount],
+  ["POST", /^\/api\/kroger\/callback$/, finishKrogerSignIn],
+  ["DELETE", /^\/api\/kroger\/account$/, disconnectKrogerAccount],
+  ["POST", /^\/api\/cart\/add$/, addToCart],
 ];
 
 function jsonResponse(status, body) {

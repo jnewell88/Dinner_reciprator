@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { IS_REMOTE_CLIENT, apiFetch } from "./api.js";
+import { IS_REMOTE_CLIENT, USES_LOCAL_BACKEND, apiFetch } from "./api.js";
 import MealPlan from "./MealPlan.jsx";
 import {
   CartError, DILLONS_CART_URL, addLinesToCart, cartAddedMessage, cartLines, clampQuantity, itemCost, itemQuantity,
@@ -46,6 +46,10 @@ function formatPrice(price) {
 }
 
 const STARTER_STORE = { id: "01400943", name: "Dillons Market" };
+// Kroger's redirect back into the Android app (KROGER_APP_REDIRECT_URI in src/local/krogerAccount.js).
+const ACCOUNT_CALLBACK_URL = "com.supperrun.app://callback";
+// Each sign-in result is applied once, even if Android delivers the link both ways.
+const handledSignInUrls = new Set();
 
 export default function App() {
   const [ingredients, setIngredients] = useState(() => {
@@ -224,23 +228,82 @@ export default function App() {
       } catch {
         // Nothing stashed; the matches can be searched again.
       }
-      const message = outcome === "connected"
-        ? "Dillons account connected."
-        : outcome === "denied"
-        ? "Dillons sign-in was cancelled."
-        : "Dillons sign-in did not complete. Try connecting again.";
-      if (outcome === "connected") {
-        setAccountNotice(message);
-        setCartNotice(message);
-      } else {
-        setAccountError(message);
-        setCartError(message);
-      }
+      showAccountOutcome(outcome);
       setActiveTab(returnTab);
     }
     loadAccountStatus();
     loadStorePreference();
   }, []);
+
+  useEffect(() => {
+    // Phone: Kroger's sign-in runs in the system browser and returns through the
+    // com.supperrun.app://callback link (AndroidManifest.xml). React state is still here unless
+    // Android stopped the app meanwhile, in which case the link arrives as the launch URL.
+    if (!USES_LOCAL_BACKEND) return undefined;
+    let cancelled = false;
+    let listener = null;
+    (async () => {
+      const { App: CapacitorApp } = await import("@capacitor/app");
+      const handle = await CapacitorApp.addListener("appUrlOpen", ({ url }) => finishAccountSignIn(url));
+      if (cancelled) {
+        handle.remove();
+        return;
+      }
+      listener = handle;
+      const launch = await CapacitorApp.getLaunchUrl();
+      if (launch?.url) finishAccountSignIn(launch.url);
+    })().catch(() => {
+      // Without the App plugin the sign-in cannot finish; connecting reports that instead.
+    });
+    return () => {
+      cancelled = true;
+      listener?.remove();
+    };
+  }, []);
+
+  function showAccountOutcome(outcome) {
+    const message = outcome === "connected"
+      ? "Dillons account connected."
+      : outcome === "denied"
+      ? "Dillons sign-in was cancelled."
+      : "Dillons sign-in did not complete. Try connecting again.";
+    if (outcome === "connected") {
+      setAccountNotice(message);
+      setCartNotice(message);
+    } else {
+      setAccountError(message);
+      setCartError(message);
+    }
+  }
+
+  async function finishAccountSignIn(url) {
+    if (typeof url !== "string" || !url.startsWith(ACCOUNT_CALLBACK_URL) || handledSignInUrls.has(url)) return;
+    handledSignInUrls.add(url);
+    setAccountError("");
+    setAccountNotice("");
+    setCartError("");
+    try {
+      const params = new URL(url).searchParams;
+      const response = await apiFetch("/api/kroger/callback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          state: params.get("state") || "",
+          code: params.get("code") || "",
+          error: params.get("error") || "",
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Dillons sign-in did not complete. Try connecting again.");
+      showAccountOutcome(data.kroger_account);
+    } catch (requestError) {
+      const message = requestError.message || "Dillons sign-in did not complete. Try connecting again.";
+      setAccountError(message);
+      setCartError(message);
+    } finally {
+      loadAccountStatus();
+    }
+  }
 
   useEffect(() => {
     setCartAdded(false);
@@ -688,7 +751,7 @@ export default function App() {
     setAccountError("");
     setAccountNotice("");
     setCartError("");
-    if (IS_REMOTE_CLIENT) {
+    if (IS_REMOTE_CLIENT && !USES_LOCAL_BACKEND) {
       // Kroger redirects to the localhost callback, which only the PC can reach.
       // The link is stored on the backend, so connecting on the PC covers this device too.
       const message = "Connect your Dillons account from the app on your computer; this phone will use that connection.";
@@ -705,6 +768,13 @@ export default function App() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Could not start the Dillons sign-in.");
+      if (USES_LOCAL_BACKEND) {
+        // Capacitor opens non-app URLs in the system browser; this page stays as it is, and
+        // finishAccountSignIn() runs when Kroger sends the browser back to the app.
+        window.location.assign(data.authorize_url);
+        setIsConnectingAccount(false);
+        return;
+      }
       try {
         window.sessionStorage.setItem("kroger-connect-stash", JSON.stringify({ results, tab: activeTab }));
       } catch {

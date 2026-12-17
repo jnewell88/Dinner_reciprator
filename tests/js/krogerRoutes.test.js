@@ -3,8 +3,14 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { setDatabaseFactory } from "../../src/local/database.js";
 import { setHttpTransport } from "../../src/local/http.js";
 import { KROGER_BASE_URL, resetKrogerTokenCache } from "../../src/local/kroger.js";
+import { pkceChallenge } from "../../src/local/krogerAccount.js";
 import { handleLocalRequest } from "../../src/local/routes.js";
-import { KROGER_APP_SETTING, setSecretStoreFactory } from "../../src/local/secrets.js";
+import {
+  KROGER_ACCOUNT_SETTING,
+  KROGER_APP_SETTING,
+  KROGER_SIGNIN_SETTING,
+  setSecretStoreFactory,
+} from "../../src/local/secrets.js";
 
 let SQL;
 let secretValues;
@@ -32,7 +38,8 @@ function product(upc, description, size, price, brand = "Kroger") {
   return { upc, description, brand, items: [{ size, price: { regular: price } }] };
 }
 
-// A fake api.kroger.com: tokens, /products (catalog by exact filter.term) and /locations.
+// A fake api.kroger.com: tokens (app and shopper grants), /products (catalog by exact
+// filter.term), /locations and /cart/add.
 function fakeKroger() {
   const state = {
     catalog: {},
@@ -41,10 +48,25 @@ function fakeKroger() {
     tokensIssued: 0,
     revokedTokens: new Set(),
     requests: [],
+    validCode: "good-code",
+    refreshStatus: 200,
+    refreshes: 0,
+    cartStatus: 204,
+    carts: [],
   };
   state.transport = async ({ method, url, params, headers, data }) => {
     state.requests.push({ method, url, params, authorization: headers.Authorization, data });
     if (url === `${KROGER_BASE_URL}/connect/oauth2/token`) {
+      const form = new URLSearchParams(data);
+      if (form.get("grant_type") === "authorization_code") {
+        if (form.get("code") !== state.validCode) return { status: 400, data: { error: "invalid_grant" } };
+        return { status: 200, data: { access_token: "acct-1", refresh_token: "refresh-1", expires_in: 1800 } };
+      }
+      if (form.get("grant_type") === "refresh_token") {
+        if (state.refreshStatus !== 200) return { status: state.refreshStatus, data: { error: "invalid_grant" } };
+        state.refreshes += 1;
+        return { status: 200, data: { access_token: `acct-r${state.refreshes}`, expires_in: "1800" } };
+      }
       if (state.tokenStatus !== 200) return { status: state.tokenStatus, data: { error: "invalid_client" } };
       state.tokensIssued += 1;
       return { status: 200, data: { access_token: `token-${state.tokensIssued}`, expires_in: 1800 } };
@@ -55,6 +77,10 @@ function fakeKroger() {
       let found = state.catalog[params["filter.term"]] || [];
       if (params["filter.brand"]) found = found.filter((entry) => entry.brand === params["filter.brand"]);
       return { status: 200, data: { data: found } };
+    }
+    if (url === `${KROGER_BASE_URL}/cart/add`) {
+      state.carts.push({ method, token, data });
+      return { status: state.cartStatus, data: "" };
     }
     if (url === `${KROGER_BASE_URL}/locations`) return { status: 200, data: JSON.stringify({ data: state.locations }) };
     return { status: 404, data: "" };
@@ -275,5 +301,166 @@ describe("POST /api/plan", () => {
       .toEqual({ status: 404, data: { detail: "None of the selected recipes were found." } });
     secretValues.clear();
     expect((await request("POST", "/api/plan", { store_id: "S1", recipe_ids: [chili] })).status).toBe(503);
+  });
+});
+
+describe("Dillons account sign-in", () => {
+  async function startSignIn() {
+    const { status, data } = await request("POST", "/api/kroger/account/connect", { return_to: "https://localhost" });
+    expect(status).toBe(200);
+    return new URL(data.authorize_url);
+  }
+
+  it("signs in with state and PKCE and keeps tokens out of responses", async () => {
+    expect((await request("GET", "/api/kroger/account")).data)
+      .toEqual({ connected: false, redirect_uri: "com.supperrun.app://callback" });
+
+    const authorize = await startSignIn();
+    expect(`${authorize.origin}${authorize.pathname}`).toBe(`${KROGER_BASE_URL}/connect/oauth2/authorize`);
+    const pending = JSON.parse(secretValues.get(KROGER_SIGNIN_SETTING));
+    expect(Object.fromEntries(authorize.searchParams)).toEqual({
+      scope: "cart.basic:write",
+      response_type: "code",
+      client_id: "app-id",
+      redirect_uri: "com.supperrun.app://callback",
+      state: pending.state,
+      code_challenge: await pkceChallenge(pending.code_verifier),
+      code_challenge_method: "S256",
+    });
+    expect(pending.state).toMatch(/^[A-Za-z0-9_-]{32}$/);
+    expect(pending.code_verifier).toMatch(/^[A-Za-z0-9_-]{64}$/);
+
+    const finished = await request("POST", "/api/kroger/callback", { state: pending.state, code: "good-code" });
+    expect(finished).toEqual({ status: 200, data: { kroger_account: "connected" } });
+    const exchange = kroger.requests.find((entry) => String(entry.data).includes("authorization_code"));
+    expect(exchange.authorization).toBe(`Basic ${btoa("app-id:app-secret")}`);
+    expect(Object.fromEntries(new URLSearchParams(exchange.data))).toEqual({
+      grant_type: "authorization_code",
+      code: "good-code",
+      redirect_uri: "com.supperrun.app://callback",
+      code_verifier: pending.code_verifier,
+    });
+    const tokens = JSON.parse(secretValues.get(KROGER_ACCOUNT_SETTING));
+    expect(tokens).toMatchObject({ access_token: "acct-1", refresh_token: "refresh-1" });
+    expect(tokens.expires_at).toBeGreaterThan(Date.now() / 1000 + 1700);
+    expect(secretValues.has(KROGER_SIGNIN_SETTING)).toBe(false);
+
+    const status = await request("GET", "/api/kroger/account");
+    expect(status.data.connected).toBe(true);
+    expect(JSON.stringify([finished, status])).not.toMatch(/acct-1|refresh-1/);
+
+    expect((await request("DELETE", "/api/kroger/account")).data).toEqual({ connected: false });
+    expect(secretValues.has(KROGER_ACCOUNT_SETTING)).toBe(false);
+  });
+
+  it("rejects stray, replayed and expired callbacks", async () => {
+    const expired = { status: 400, data: { detail: "This sign-in link expired. Start again from Settings." } };
+    expect(await request("POST", "/api/kroger/callback", { state: "x", code: "good-code" })).toEqual(expired);
+
+    await startSignIn();
+    const pending = JSON.parse(secretValues.get(KROGER_SIGNIN_SETTING));
+    // Someone else's state does not cancel the sign-in in progress.
+    expect(await request("POST", "/api/kroger/callback", { state: "forged", code: "good-code" })).toEqual(expired);
+    expect(await request("POST", "/api/kroger/callback", { state: pending.state, error: "access_denied" }))
+      .toEqual({ status: 200, data: { kroger_account: "denied" } });
+    expect(await request("POST", "/api/kroger/callback", { state: pending.state, code: "good-code" })).toEqual(expired);
+
+    await startSignIn();
+    const old = JSON.parse(secretValues.get(KROGER_SIGNIN_SETTING));
+    secretValues.set(KROGER_SIGNIN_SETTING, JSON.stringify({ ...old, created_at: Date.now() - 11 * 60 * 1000 }));
+    expect(await request("POST", "/api/kroger/callback", { state: old.state, code: "good-code" })).toEqual(expired);
+
+    await startSignIn();
+    const badCode = JSON.parse(secretValues.get(KROGER_SIGNIN_SETTING));
+    expect((await request("POST", "/api/kroger/callback", { state: badCode.state, code: "wrong" })).data)
+      .toEqual({ kroger_account: "error" });
+    expect(secretValues.has(KROGER_ACCOUNT_SETTING)).toBe(false);
+  });
+
+  it("needs app credentials to start", async () => {
+    secretValues.clear();
+    expect((await request("POST", "/api/kroger/account/connect", {})).status).toBe(503);
+  });
+});
+
+describe("POST /api/cart/add", () => {
+  const lines = { items: [{ upc: "0001111041700", quantity: 2 }, { upc: "00011110417" }] };
+
+  function linkAccount(tokens = {}) {
+    secretValues.set(KROGER_ACCOUNT_SETTING, JSON.stringify({
+      access_token: "acct-1", refresh_token: "refresh-1", expires_at: Date.now() / 1000 + 1800, ...tokens,
+    }));
+  }
+
+  it("adds items with the shopper token", async () => {
+    linkAccount();
+    expect(await request("POST", "/api/cart/add", lines)).toEqual({ status: 200, data: { added: 2, packages: 3 } });
+    expect(kroger.carts).toEqual([{
+      method: "PUT",
+      token: "acct-1",
+      data: { items: [
+        { upc: "0001111041700", quantity: 2, modality: "PICKUP" },
+        { upc: "00011110417", quantity: 1, modality: "PICKUP" },
+      ] },
+    }]);
+  });
+
+  it("refreshes an expiring token first and keeps the refresh token", async () => {
+    linkAccount({ expires_at: Date.now() / 1000 + 30 });
+    expect((await request("POST", "/api/cart/add", lines)).status).toBe(200);
+    expect(kroger.carts.map((cart) => cart.token)).toEqual(["acct-r1"]);
+    expect(JSON.parse(secretValues.get(KROGER_ACCOUNT_SETTING))).toMatchObject({ access_token: "acct-r1", refresh_token: "refresh-1" });
+  });
+
+  it("retries once with a refreshed token when Kroger rejects the token", async () => {
+    linkAccount();
+    kroger.revokedTokens.add("acct-1");
+    expect((await request("POST", "/api/cart/add", lines)).status).toBe(200);
+    expect(kroger.refreshes).toBe(1);
+
+    kroger.revokedTokens.add("acct-r1");
+    kroger.revokedTokens.add("acct-r2");
+    expect(await request("POST", "/api/cart/add", lines)).toEqual({
+      status: 401, data: { detail: "Dillons rejected your sign-in. Reconnect your account in Settings." },
+    });
+    expect(secretValues.has(KROGER_ACCOUNT_SETTING)).toBe(false);
+  });
+
+  it("asks to reconnect when the refresh token is rejected or missing", async () => {
+    const expiredSignIn = { status: 401, data: { detail: "Your Dillons sign-in expired. Reconnect it in Settings." } };
+    linkAccount({ expires_at: 0 });
+    kroger.refreshStatus = 400;
+    expect(await request("POST", "/api/cart/add", lines)).toEqual(expiredSignIn);
+    expect(secretValues.has(KROGER_ACCOUNT_SETTING)).toBe(false);
+
+    linkAccount({ expires_at: 0, refresh_token: null });
+    expect(await request("POST", "/api/cart/add", lines)).toEqual(expiredSignIn);
+    expect(await request("POST", "/api/cart/add", lines)).toEqual({
+      status: 401, data: { detail: "Connect your Dillons account in Settings first." },
+    });
+  });
+
+  it("refreshes once for parallel requests", async () => {
+    linkAccount({ expires_at: 0 });
+    const results = await Promise.all([1, 2, 3].map(() => request("POST", "/api/cart/add", lines)));
+    expect(results.map((result) => result.status)).toEqual([200, 200, 200]);
+    expect(kroger.refreshes).toBe(1);
+  });
+
+  it("validates items and reports Kroger failures", async () => {
+    linkAccount();
+    for (const body of [
+      { items: [] },
+      { items: [{ upc: "123" }] },
+      { items: [{ upc: "0001111041700", quantity: 0 }] },
+      { items: [{ upc: "0001111041700", quantity: 1.5 }] },
+      { items: [{ upc: "0001111041700" }], modality: "SHIP" },
+      { items: Array.from({ length: 101 }, () => ({ upc: "0001111041700" })) },
+    ]) {
+      expect((await request("POST", "/api/cart/add", body)).status).toBe(422);
+    }
+    kroger.cartStatus = 500;
+    expect(await request("POST", "/api/cart/add", lines))
+      .toEqual({ status: 502, data: { detail: "Dillons could not add the items to your cart." } });
   });
 });

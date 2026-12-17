@@ -119,3 +119,19 @@ export function loadKrogerAccountTokens() {
 export function clearKrogerAccountTokens() {
   return clearSecret(KROGER_ACCOUNT_SETTING);
 }
+
+// The one sign-in in progress: { state, code_verifier, created_at (epoch ms) }. Kept in the Keystore
+// rather than memory so it survives Android stopping the app while the browser shows Kroger's page.
+export const KROGER_SIGNIN_SETTING = "kroger_signin";
+
+export function savePendingKrogerSignIn(pending) {
+  return saveSecret(KROGER_SIGNIN_SETTING, pending);
+}
+
+export function loadPendingKrogerSignIn() {
+  return loadSecret(KROGER_SIGNIN_SETTING);
+}
+
+export function clearPendingKrogerSignIn() {
+  return clearSecret(KROGER_SIGNIN_SETTING);
+}

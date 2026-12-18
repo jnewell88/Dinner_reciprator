@@ -1,5 +1,7 @@
 # Claude Code Handoff
 
+`PROGRESS.md` is the running record of what is done and what is next; the user switches between an Ubuntu and a Windows machine. Read it at the start of a session. At the end of each session, update it ("Where things stand", "Next up", "Done", and "Last updated" with the machine), and commit it with the work.
+
 ## Project
 
 Supper Run is a local React/Vite frontend with a FastAPI backend. The backend calls Kroger for nearby stores and product matches, and checks recipe sources (TheMealDB, Budget Bytes, and Allrecipes). The app runs as a single-user local tool; it does not yet have accounts or multi-user data isolation.

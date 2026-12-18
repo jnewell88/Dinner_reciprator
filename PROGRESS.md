@@ -13,6 +13,8 @@ Last updated: 2026-12-18 (Windows)
 
 ## Next up
 
+0. **On Ubuntu after switching (2026-12-18):** `git checkout on-device-meal-plan && git pull`, `npm install`, then step 3 (build) and step 2 (download the backup from the web app). The phone's installed app is signed with the Windows debug key, so installing an Ubuntu-built APK needs an uninstall first (wipes the phone's data) or the Windows `~/.android/debug.keystore` copied over. Simplest: do the backup download on Ubuntu, but keep installing from Windows until the keystores match.
+
 1. **First real Dillons sign-in and cart add from the phone.** Tested only against a fake Kroger so far.
    - Build with `npm run android:apk` and install it (commands below).
    - Check the return link reaches the app: `adb shell pm query-activities -a android.intent.action.VIEW -d "com.supperrun.app://callback"`.
@@ -51,7 +53,7 @@ Last updated: 2026-12-18 (Windows)
 
 ## Switching machines
 
-- Pull first: `git pull` on the active branch.
+- Pull first: `git pull` on the active branch. Then `npm install` if `package.json` changed (it did since the last Ubuntu session: `@capacitor/app` was added 2026-12-17).
 - Each machine signs debug APKs with its own key, so installing a build from the other machine fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. Uninstall the app first (this wipes its saved recipes and credentials on the phone) or copy `~/.android/debug.keystore` between the machines so both use the same key.
 - Build the APK on either machine: `npm run android:apk` (no settings). It finds JDK 17 (`~/Android/jdk` if `JAVA_HOME` isn't 17+), the SDK (`~/Android/Sdk`), and on Windows the portable Node 20 (`~/Android/node`).
 - Ubuntu: venv interpreter `.venv/bin/python`; adb at `~/Android/Sdk/platform-tools/adb`.

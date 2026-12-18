@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { IS_NATIVE_APP, IS_REMOTE_CLIENT, USES_LOCAL_BACKEND, apiFetch } from "./api.js";
+import { IS_NATIVE_APP, apiFetch } from "./api.js";
 import MealPlan from "./MealPlan.jsx";
 import {
   CartError, DILLONS_CART_URL, addLinesToCart, cartAddedMessage, cartLines, clampQuantity, itemCost, itemQuantity,
@@ -243,7 +243,7 @@ export default function App() {
     // Phone: Kroger's sign-in runs in the system browser and returns through the
     // com.supperrun.app://callback link (AndroidManifest.xml). React state is still here unless
     // Android stopped the app meanwhile, in which case the link arrives as the launch URL.
-    if (!USES_LOCAL_BACKEND) return undefined;
+    if (!IS_NATIVE_APP) return undefined;
     let cancelled = false;
     let listener = null;
     (async () => {
@@ -810,14 +810,6 @@ export default function App() {
     setAccountError("");
     setAccountNotice("");
     setCartError("");
-    if (IS_REMOTE_CLIENT && !USES_LOCAL_BACKEND) {
-      // Kroger redirects to the localhost callback, which only the PC can reach.
-      // The link is stored on the backend, so connecting on the PC covers this device too.
-      const message = "Connect your Dillons account from the app on your computer; this phone will use that connection.";
-      if (activeTab === "settings") setAccountError(message);
-      else setCartError(message);
-      return;
-    }
     setIsConnectingAccount(true);
     try {
       const response = await apiFetch("/api/kroger/account/connect", {
@@ -827,7 +819,7 @@ export default function App() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Could not start the Dillons sign-in.");
-      if (USES_LOCAL_BACKEND) {
+      if (IS_NATIVE_APP) {
         // Capacitor opens non-app URLs in the system browser; this page stays as it is, and
         // finishAccountSignIn() runs when Kroger sends the browser back to the app.
         window.location.assign(data.authorize_url);

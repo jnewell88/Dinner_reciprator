@@ -21,11 +21,10 @@ from urllib.parse import urlencode
 
 import requests
 from fastapi import Body, FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 
-from config import KROGER_REDIRECT_URI, MOBILE_APP_ORIGINS
+from config import KROGER_REDIRECT_URI
 from src import database
 from src.kroger_client import (
     KrogerAccountAuthorizationError,
@@ -45,13 +44,11 @@ from src.secure_credentials import (
     save_kroger_credentials,
 )
 
+# Same-origin only: the browser reaches it through the Vite /api proxy, and the Android app
+# runs its own on-device backend (src/local/), so no CORS origins are allowed.
 app = FastAPI(title="Dinner Reciprator API")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=MOBILE_APP_ORIGINS,
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Content-Type"],
-)
+
+
 def serialize_saved_recipe(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],

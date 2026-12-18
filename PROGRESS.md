@@ -6,10 +6,10 @@ Last updated: 2026-12-18 (Windows)
 
 ## Where things stand
 
-- Active branch: `on-device-meal-plan` (pushed; `main` is 3 commits behind and has not been merged).
+- Active branch: `on-device-meal-plan` (pushed). `main` has PROGRESS.md but none of the on-device work; merge when the phone app is ready.
 - Goal in progress: the Android app works without the PC (on-device backend in `src/local/`, see CLAUDE.md "On-Device Backend").
-- Every api.py route now has a local JS handler. 124 JS tests pass (`npm run test:js`).
-- Paused at: the APK with Dillons sign-in + cart was built on Windows but not installed, because the phone (Galaxy S24) kept dropping off USB.
+- Every api.py route now has a local JS handler. 131 JS tests pass (`npm run test:js`).
+- Paused at: backup/restore is built and committed. The phone (Galaxy S24) still needs a fresh APK with Dillons sign-in, cart, and backup/restore; it was not connected (it keeps dropping off USB).
 
 ## Next up
 
@@ -19,17 +19,27 @@ Last updated: 2026-12-18 (Windows)
    - In the app: re-enter the Kroger app credentials in Settings (uninstalling the app wipes them), tap "Connect Dillons account", sign in on Kroger's page, and expect "Dillons account connected".
    - Add one or two matched products to the cart and check the cart on dillons.com.
    - Watch for a token-exchange error: Kroger's support for PKCE is not confirmed.
-2. **One-time transfer** of the PC's saved recipes and store preference to the phone.
+2. **Move the real recipes to the phone** (code done 2026-12-18; needs the Ubuntu install, where `data/app.sqlite3` lives):
+   - On Ubuntu, run the web app, open Settings → "Download backup".
+   - Copy the file to the phone (USB, email to yourself, Drive…).
+   - In the phone app (a build that includes backup/restore), Settings → "Restore from backup" and pick the file.
+   - Check the Saved recipes tab and the chosen store.
 3. **Make the local backend the default:** drop the `VITE_API_BASE` requirement and the `IS_REMOTE_CLIENT` "connect on your PC" path, and make `scripts/build-android.sh` work on Windows (the `local.properties` path and `JAVA_HOME`).
+
+## Later ideas
+
+- Backup download from the phone (its WebView can't save downloads; would need the Capacitor Filesystem/Share plugins).
 
 ## Open checks (from CLAUDE.md "Next Checks and Known Gaps")
 
-- The Settings tab UI has not been exercised in a browser.
+- The Settings tab UI has not been exercised in a browser (credentials form, and the new Backup and restore buttons on the PC and the phone).
 - Block-cheese and alternatives behavior has been checked only against a fake catalog; spot-check with real Kroger results.
 - PC-side Dillons linking and cart add have also been checked only with mocked Kroger responses.
 
 ## Done
 
+- 2026-12-18: Backup and restore (Settings tab): download saved recipes + store as a JSON file on the PC, restore it on the phone (or the other way in a browser). Same routes on both sides, round-trip verified identical.
+- 2026-12-18: PROGRESS.md added (on `main` too).
 - 2026-12-17: Dillons sign-in (OAuth with state + PKCE, custom-scheme return link) and cart add ported to the phone (`e47814c`).
 - 2026-12-17: First real-device run on the Galaxy S24: Settings, store search, recipe search and import across all sources (Allrecipes included), product matching and Meal Plan all worked.
 - 2026-12-17: Meal Plan ported to the phone (`22fd987`), with Python-parity fixtures.

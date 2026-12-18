@@ -20,7 +20,7 @@ import secrets
 from urllib.parse import urlencode
 
 import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator
@@ -1718,6 +1718,171 @@ def delete_saved_recipe(recipe_id: int) -> dict[str, bool]:
     if cursor.rowcount == 0:
         raise HTTPException(status_code=404, detail="Saved recipe was not found.")
     return {"deleted": True}
+
+
+# --- Backup: move saved recipes and the chosen store between the PC and the phone ---
+# Never includes credentials or Dillons sign-in tokens. src/local/routes.js mirrors this; keep in sync.
+
+BACKUP_FORMAT = "supper-run-backup"
+BACKUP_VERSION = 1
+BACKUP_MAX_RECIPES = 1000
+BACKUP_MAX_LINES = 300
+BACKUP_MAX_TEXT = 10000
+BACKUP_RECIPE_SOURCES = ("themealdb", "budgetbytes", "allrecipes", "pioneerwoman", "custom")
+BACKUP_TIMESTAMP_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?", flags=re.ASCII)
+BACKUP_INVALID = "This file is not a Supper Run backup."
+
+
+def backup_text(value: Any, max_length: int, min_length: int = 0) -> str | None:
+    if not isinstance(value, str) or not min_length <= len(value) <= max_length:
+        return None
+    return value
+
+
+def backup_recipe(value: Any) -> dict[str, Any] | None:
+    """A validated copy of one backup recipe, or None if any field is missing or malformed."""
+    if not isinstance(value, dict):
+        return None
+    source = value.get("source")
+    source_recipe_id = backup_text(value.get("source_recipe_id"), 500, 1)
+    title = backup_text(value.get("title"), 200, 1)
+    url = backup_text(value.get("url"), 2000)
+    servings = backup_text(value.get("servings", ""), 60)
+    saved_at = backup_text(value.get("saved_at"), 40, 1)
+    ingredients = value.get("ingredients")
+    instructions = value.get("instructions")
+    if (
+        source not in BACKUP_RECIPE_SOURCES
+        or None in (source_recipe_id, title, url, servings, saved_at)
+        or not BACKUP_TIMESTAMP_PATTERN.fullmatch(saved_at)
+        # The saved view links to url, so only web links (or none, for your own recipes).
+        or (url and not re.match(r"https?://", url, flags=re.IGNORECASE))
+        or not isinstance(ingredients, list)
+        or not isinstance(instructions, list)
+        or len(ingredients) > BACKUP_MAX_LINES
+        or len(instructions) > BACKUP_MAX_LINES
+    ):
+        return None
+    cleaned_ingredients = []
+    for ingredient in ingredients:
+        if not isinstance(ingredient, dict):
+            return None
+        name = backup_text(ingredient.get("name"), BACKUP_MAX_TEXT, 1)
+        amount = backup_text(ingredient.get("amount", ""), BACKUP_MAX_TEXT)
+        if name is None or amount is None:
+            return None
+        cleaned_ingredients.append({"name": name, "amount": amount})
+    if any(backup_text(step, BACKUP_MAX_TEXT) is None for step in instructions):
+        return None
+    return {
+        "source": source,
+        "source_recipe_id": source_recipe_id,
+        "title": title,
+        "url": url,
+        "servings": servings,
+        "saved_at": saved_at,
+        "ingredients": cleaned_ingredients,
+        "instructions": list(instructions),
+    }
+
+
+@app.get("/api/backup")
+def export_backup() -> dict[str, Any]:
+    with database.connect() as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute("SELECT * FROM saved_recipes ORDER BY saved_at, id").fetchall()
+    return {
+        "format": BACKUP_FORMAT,
+        "version": BACKUP_VERSION,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "store": get_store_preference()["store"],
+        "recipes": [
+            {
+                "source": row["source"],
+                "source_recipe_id": row["source_recipe_id"],
+                "title": row["title"],
+                "url": row["url"],
+                "servings": row["servings"],
+                "saved_at": row["saved_at"],
+                "ingredients": json.loads(row["ingredients_json"]),
+                "instructions": json.loads(row["instructions_json"]),
+            }
+            for row in rows
+        ],
+    }
+
+
+@app.post("/api/backup/restore")
+def restore_backup(backup: Any = Body(...)) -> dict[str, Any]:
+    """Adds the backup's recipes (replacing ones already saved from the same source) and its store.
+    Nothing is deleted. The whole file is checked before anything is written."""
+    if not isinstance(backup, dict) or backup.get("format") != BACKUP_FORMAT:
+        raise HTTPException(status_code=422, detail=BACKUP_INVALID)
+    version = backup.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise HTTPException(status_code=422, detail=BACKUP_INVALID)
+    if version > BACKUP_VERSION:
+        raise HTTPException(status_code=422, detail="This backup was made by a newer version of Supper Run.")
+    recipes = backup.get("recipes")
+    if not isinstance(recipes, list):
+        raise HTTPException(status_code=422, detail=BACKUP_INVALID)
+    if len(recipes) > BACKUP_MAX_RECIPES:
+        raise HTTPException(status_code=422, detail=f"A backup can hold at most {BACKUP_MAX_RECIPES} recipes.")
+    cleaned = []
+    keys = set()
+    for position, value in enumerate(recipes, start=1):
+        recipe = backup_recipe(value)
+        if recipe is None:
+            raise HTTPException(status_code=422, detail=f"Recipe {position} in the backup is not valid.")
+        key = (recipe["source"], recipe["source_recipe_id"])
+        if key in keys:
+            raise HTTPException(status_code=422, detail=f"Recipe {position} appears twice in the backup.")
+        keys.add(key)
+        cleaned.append(recipe)
+    store = None
+    if backup.get("store") is not None:
+        try:
+            store = StorePreference(**backup["store"]).model_dump()
+        except (ValueError, TypeError) as error:
+            raise HTTPException(status_code=422, detail="The store in the backup is not valid.") from error
+
+    added = 0
+    with database.connect() as connection:
+        for recipe in cleaned:
+            exists = connection.execute(
+                "SELECT 1 FROM saved_recipes WHERE source = ? AND source_recipe_id = ?",
+                (recipe["source"], recipe["source_recipe_id"]),
+            ).fetchone()
+            added += exists is None
+            # Same upsert as save_recipe_record(), but a new row keeps the backup's saved_at.
+            connection.execute(
+                """INSERT INTO saved_recipes
+                    (source, source_recipe_id, title, url, ingredients_json, instructions_json, servings, saved_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source, source_recipe_id) DO UPDATE SET
+                        title = excluded.title,
+                        url = excluded.url,
+                        ingredients_json = excluded.ingredients_json,
+                        instructions_json = excluded.instructions_json,
+                        servings = excluded.servings""",
+                (
+                    recipe["source"],
+                    recipe["source_recipe_id"],
+                    recipe["title"],
+                    recipe["url"],
+                    json.dumps(recipe["ingredients"]),
+                    json.dumps(recipe["instructions"]),
+                    recipe["servings"],
+                    recipe["saved_at"],
+                ),
+            )
+        if store is not None:
+            connection.execute(
+                "INSERT INTO preferences(name, value) VALUES('store', ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+                (json.dumps(store),),
+            )
+    return {"added": added, "updated": len(cleaned) - added, "store": store}
 
 
 @app.post("/api/search")

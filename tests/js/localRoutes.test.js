@@ -200,3 +200,120 @@ describe("saved and custom recipes", () => {
     expect((await request("POST", "/api/recipes/custom", { ...custom, title: "x".repeat(201) })).status).toBe(422);
   });
 });
+
+describe("backup and restore", () => {
+  function recipe(overrides = {}) {
+    return {
+      source: "budgetbytes",
+      source_recipe_id: "https://www.budgetbytes.com/chili/",
+      title: "Chili",
+      url: "https://www.budgetbytes.com/chili/",
+      servings: "6 servings",
+      saved_at: "2026-11-01T12:00:00.000000+00:00",
+      ingredients: [{ name: "ground beef", amount: "1 lb" }, { name: "salt", amount: "" }],
+      instructions: ["Brown the beef.", "Simmer."],
+      ...overrides,
+    };
+  }
+
+  function backup(recipes, overrides = {}) {
+    return { format: "supper-run-backup", version: 1, exported_at: "x", store: null, recipes, ...overrides };
+  }
+
+  async function expectRejected(body, detail) {
+    expect(await request("POST", "/api/backup/restore", body)).toEqual({ status: 422, data: { detail } });
+  }
+
+  it("exports recipes and the store but no secrets", async () => {
+    secretValues.set(KROGER_APP_SETTING, JSON.stringify({ client_id: "app-id", client_secret: "s3cret" }));
+    const custom = (await request("POST", "/api/recipes/custom", { title: "Toast", ingredients: ["2 slices bread"] })).data;
+    await request("PUT", "/api/preferences/store", { id: "62000123", name: "Dillons Downtown" });
+
+    const { status, data } = await request("GET", "/api/backup");
+    expect(status).toBe(200);
+    expect(data).toMatchObject({ format: "supper-run-backup", version: 1, store: { id: "62000123", name: "Dillons Downtown" } });
+    expect(data.recipes).toHaveLength(1);
+    expect(Object.keys(data.recipes[0]).sort()).toEqual(
+      ["ingredients", "instructions", "saved_at", "servings", "source", "source_recipe_id", "title", "url"],
+    );
+    expect(data.recipes[0].saved_at).toBe(custom.saved_recipe.saved_at);
+    expect(data.recipes[0].ingredients).toEqual([{ name: "bread", amount: "2 slices" }]);
+    expect(JSON.stringify(data)).not.toMatch(/s3cret|app-id/);
+  });
+
+  it("round-trips into an empty database", async () => {
+    const older = recipe({
+      source: "themealdb", source_recipe_id: "52772", url: "https://www.themealdb.com/meal/52772",
+      saved_at: "2026-10-01T08:00:00+00:00",
+    });
+    const newer = recipe();
+    const store = { id: "70100", name: "Dillons East" };
+    expect(await request("POST", "/api/backup/restore", backup([older, newer], { store }))).toEqual({
+      status: 200, data: { added: 2, updated: 0, store },
+    });
+    expect((await request("GET", "/api/preferences/store")).data).toEqual({ store });
+    expect((await request("GET", "/api/backup")).data.recipes).toEqual([older, newer]);
+  });
+
+  it("updates a matching recipe in place and keeps the others", async () => {
+    await request("POST", "/api/backup/restore", backup([recipe()]));
+    const other = (await request("POST", "/api/recipes/custom", { title: "Toast", ingredients: ["bread"] })).data.saved_recipe;
+    const before = (await request("GET", "/api/recipes/saved")).data.recipes.find((r) => r.source === "budgetbytes");
+
+    const changed = recipe({ title: "Better Chili", saved_at: "2026-12-01T00:00:00+00:00", instructions: ["Simmer longer."] });
+    expect((await request("POST", "/api/backup/restore", backup([changed]))).data).toEqual({ added: 0, updated: 1, store: null });
+    const recipes = (await request("GET", "/api/recipes/saved")).data.recipes;
+    expect(recipes.map((r) => r.id).sort()).toEqual([before.id, other.id].sort());
+    const updated = recipes.find((r) => r.id === before.id);
+    expect(updated).toMatchObject({ title: "Better Chili", instructions: ["Simmer longer."], saved_at: before.saved_at });
+  });
+
+  it("fills in missing optional fields and drops extra keys", async () => {
+    const { servings: _unused, ...bare } = recipe({ ingredients: [{ name: "rice", note: "ignored" }] });
+    await request("POST", "/api/backup/restore", backup([bare]));
+    const [row] = (await request("GET", "/api/backup")).data.recipes;
+    expect(row.servings).toBe("");
+    expect(row.ingredients).toEqual([{ name: "rice", amount: "" }]);
+  });
+
+  it("rejects files that are not backups", async () => {
+    for (const body of [[], "text", { recipes: [] }, backup([], { format: "other" }), backup([], { version: "1" }),
+      backup([], { version: 0 }), backup([], { version: true }), backup({})]) {
+      await expectRejected(body, "This file is not a Supper Run backup.");
+    }
+    await expectRejected(backup([], { version: 2 }), "This backup was made by a newer version of Supper Run.");
+  });
+
+  it("rejects bad recipes without writing anything", async () => {
+    const badValues = [
+      { source: "elsewhere" },
+      { source_recipe_id: "" },
+      { title: "" },
+      { title: "x".repeat(201) },
+      { url: "javascript:alert(1)" },
+      { servings: null },
+      { saved_at: "yesterday" },
+      { ingredients: "rice" },
+      { ingredients: [{ amount: "1 cup" }] },
+      { ingredients: [{ name: "rice", amount: null }] },
+      { instructions: [1] },
+      { instructions: Array(301).fill("step") },
+    ];
+    for (const overrides of badValues) {
+      await expectRejected(backup([recipe({ source_recipe_id: "ok", url: "" }), recipe(overrides)]),
+        "Recipe 2 in the backup is not valid.");
+    }
+    await expectRejected(backup([recipe(), recipe()]), "Recipe 2 appears twice in the backup.");
+    await expectRejected(backup([recipe()], { store: { id: "bad id!", name: "x" } }), "The store in the backup is not valid.");
+    await expectRejected(backup([recipe()], { store: "Dillons" }), "The store in the backup is not valid.");
+    expect((await request("GET", "/api/recipes/saved")).data.recipes).toEqual([]);
+    expect((await request("GET", "/api/preferences/store")).data).toEqual({ store: null });
+    await expectRejected(backup(Array.from({ length: 1001 }, (_, i) => recipe({ source_recipe_id: String(i) }))),
+      "A backup can hold at most 1000 recipes.");
+  });
+
+  it("counts a title by characters, like the PC", async () => {
+    // 200 emoji are 400 UTF-16 units but 200 characters, which the PC accepts.
+    expect((await request("POST", "/api/backup/restore", backup([recipe({ title: "🌶".repeat(200) })]))).status).toBe(200);
+  });
+});

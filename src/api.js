@@ -7,6 +7,9 @@ export const API_BASE = (import.meta.env.VITE_API_BASE || "").replace(/\/+$/, ""
 // True inside the packaged app, where the page origin is not the backend.
 export const IS_REMOTE_CLIENT = API_BASE !== "";
 
+// True in the Android app. Its WebView cannot save browser downloads.
+export const IS_NATIVE_APP = Capacitor.isNativePlatform();
+
 // On-device backend (src/local/): routes it implements run on the phone instead of the network.
 // Only in the native app, never in a browser, whose secure-storage fallback is localStorage.
 // Opt-in with VITE_LOCAL_BACKEND=1 until every route is ported; the others still use API_BASE.

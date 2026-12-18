@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { IS_REMOTE_CLIENT, USES_LOCAL_BACKEND, apiFetch } from "./api.js";
+import { useEffect, useRef, useState } from "react";
+import { IS_NATIVE_APP, IS_REMOTE_CLIENT, USES_LOCAL_BACKEND, apiFetch } from "./api.js";
 import MealPlan from "./MealPlan.jsx";
 import {
   CartError, DILLONS_CART_URL, addLinesToCart, cartAddedMessage, cartLines, clampQuantity, itemCost, itemQuantity,
@@ -119,6 +119,10 @@ export default function App() {
   const [isConnectingAccount, setIsConnectingAccount] = useState(false);
   const [accountError, setAccountError] = useState("");
   const [accountNotice, setAccountNotice] = useState("");
+  const [isBackingUp, setIsBackingUp] = useState(false);
+  const [backupError, setBackupError] = useState("");
+  const [backupNotice, setBackupNotice] = useState("");
+  const backupFileInput = useRef(null);
   const [isAddingToCart, setIsAddingToCart] = useState(false);
   const [cartAdded, setCartAdded] = useState(false);
   const [cartError, setCartError] = useState("");
@@ -731,6 +735,61 @@ export default function App() {
       }
     } catch {
       // Keep the browser's saved store.
+    }
+  }
+
+  async function downloadBackup() {
+    setBackupError("");
+    setBackupNotice("");
+    setIsBackingUp(true);
+    try {
+      const response = await apiFetch("/api/backup");
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "The backup could not be made.");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
+      link.download = `supper-run-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      const count = data.recipes.length;
+      setBackupNotice(`Backup downloaded: ${count} recipe${count === 1 ? "" : "s"}${data.store ? " and your store" : ""}.`);
+    } catch (requestError) {
+      setBackupError(requestError.message || "Could not make the backup.");
+    } finally {
+      setIsBackingUp(false);
+    }
+  }
+
+  async function restoreBackup(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setBackupError("");
+    setBackupNotice("");
+    setIsBackingUp(true);
+    try {
+      if (file.size > 20 * 1024 * 1024) throw new Error("That file is too large to be a Supper Run backup.");
+      let backup;
+      try {
+        backup = JSON.parse(await file.text());
+      } catch {
+        throw new Error("This file is not a Supper Run backup.");
+      }
+      const response = await apiFetch("/api/backup/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(backup),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "The backup could not be restored.");
+      if (data.store) setSelectedStore(data.store);
+      const parts = [`${data.added} recipe${data.added === 1 ? "" : "s"} added`, `${data.updated} updated`];
+      if (data.store) parts.push(`store set to ${data.store.name}`);
+      setBackupNotice(`Restored: ${parts.join(", ")}.`);
+    } catch (requestError) {
+      setBackupError(requestError.message || "Could not restore the backup.");
+    } finally {
+      setIsBackingUp(false);
     }
   }
 
@@ -1760,6 +1819,44 @@ export default function App() {
             )}
             {accountError && <p className="store-error" role="alert">{accountError}</p>}
             {accountNotice && <p className="recipe-notice" role="status">{accountNotice}</p>}
+
+            <div className="settings-heading account-heading">
+              <div>
+                <p className="panel-kicker">MOVE YOUR DATA</p>
+                <h2>Backup and restore</h2>
+              </div>
+            </div>
+            <p className="settings-description">
+              {IS_NATIVE_APP
+                ? "Restore saved recipes and your store from a backup file made on your PC (Settings → Download backup). Recipes already here are updated, and nothing is deleted."
+                : "Download your saved recipes and chosen store as a file, then restore it in the phone app’s Settings. Kroger credentials and your Dillons sign-in are never included."}
+            </p>
+            <div className="credential-actions">
+              {!IS_NATIVE_APP && (
+                <button className="recipe-search-button" type="button" onClick={downloadBackup} disabled={isBackingUp}>
+                  {isBackingUp ? <LoaderCircle className="spin" size={17} /> : null}
+                  <span>Download backup</span>
+                </button>
+              )}
+              <button
+                className={IS_NATIVE_APP ? "recipe-search-button" : "clear-credentials-button restore-backup-button"}
+                type="button"
+                onClick={() => backupFileInput.current?.click()}
+                disabled={isBackingUp}
+              >
+                {IS_NATIVE_APP && isBackingUp ? <LoaderCircle className="spin" size={17} /> : null}
+                <span>Restore from backup</span>
+              </button>
+              <input
+                ref={backupFileInput}
+                type="file"
+                accept={IS_NATIVE_APP ? undefined : "application/json,.json"}
+                onChange={restoreBackup}
+                hidden
+              />
+            </div>
+            {backupError && <p className="store-error" role="alert">{backupError}</p>}
+            {backupNotice && <p className="recipe-notice" role="status">{backupNotice}</p>}
           </section>
         )}
 

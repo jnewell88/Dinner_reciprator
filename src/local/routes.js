@@ -251,6 +251,156 @@ async function refreshSavedRecipe(_body, idText) {
   return { saved_recipe: await saveRecipeRecord(row.source, row.source_recipe_id, recipe) };
 }
 
+// --- Backup: move saved recipes and the chosen store between the PC and the phone ---
+// Mirrors export_backup() / restore_backup() in api.py. Never includes credentials or sign-in tokens.
+
+const BACKUP_FORMAT = "supper-run-backup";
+const BACKUP_VERSION = 1;
+const BACKUP_MAX_RECIPES = 1000;
+const BACKUP_MAX_LINES = 300;
+const BACKUP_MAX_TEXT = 10000;
+const BACKUP_RECIPE_SOURCES = new Set(["themealdb", "budgetbytes", "allrecipes", "pioneerwoman", "custom"]);
+const BACKUP_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?$/;
+const BACKUP_INVALID = "This file is not a Supper Run backup.";
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Python measures str length in code points; JS .length counts UTF-16 units.
+function backupText(value, maxLength, minLength = 0) {
+  if (typeof value !== "string") return null;
+  const length = [...value].length;
+  return length >= minLength && length <= maxLength ? value : null;
+}
+
+// A validated copy of one backup recipe, or null if any field is missing or malformed.
+function backupRecipe(value) {
+  if (!isPlainObject(value)) return null;
+  const { source, ingredients, instructions } = value;
+  const sourceRecipeId = backupText(value.source_recipe_id, 500, 1);
+  const title = backupText(value.title, 200, 1);
+  const url = backupText(value.url, 2000);
+  const servings = backupText(value.servings === undefined ? "" : value.servings, 60);
+  const savedAt = backupText(value.saved_at, 40, 1);
+  if (
+    !BACKUP_RECIPE_SOURCES.has(source) ||
+    [sourceRecipeId, title, url, servings, savedAt].includes(null) ||
+    !BACKUP_TIMESTAMP_PATTERN.test(savedAt) ||
+    // The saved view links to url, so only web links (or none, for your own recipes).
+    (url && !/^https?:\/\//i.test(url)) ||
+    !Array.isArray(ingredients) ||
+    !Array.isArray(instructions) ||
+    ingredients.length > BACKUP_MAX_LINES ||
+    instructions.length > BACKUP_MAX_LINES
+  ) {
+    return null;
+  }
+  const cleanedIngredients = [];
+  for (const ingredient of ingredients) {
+    if (!isPlainObject(ingredient)) return null;
+    const name = backupText(ingredient.name, BACKUP_MAX_TEXT, 1);
+    const amount = backupText(ingredient.amount === undefined ? "" : ingredient.amount, BACKUP_MAX_TEXT);
+    if (name === null || amount === null) return null;
+    cleanedIngredients.push({ name, amount });
+  }
+  if (instructions.some((step) => backupText(step, BACKUP_MAX_TEXT) === null)) return null;
+  return {
+    source,
+    source_recipe_id: sourceRecipeId,
+    title,
+    url,
+    servings,
+    saved_at: savedAt,
+    ingredients: cleanedIngredients,
+    instructions: [...instructions],
+  };
+}
+
+async function exportBackup() {
+  const database = await getDatabase();
+  const rows = await database.query("SELECT * FROM saved_recipes ORDER BY saved_at, id");
+  return {
+    format: BACKUP_FORMAT,
+    version: BACKUP_VERSION,
+    exported_at: utcTimestamp(),
+    store: (await getStorePreference()).store,
+    recipes: rows.map((row) => ({
+      source: row.source,
+      source_recipe_id: row.source_recipe_id,
+      title: row.title,
+      url: row.url,
+      servings: row.servings ?? "",
+      saved_at: row.saved_at,
+      ingredients: JSON.parse(row.ingredients_json),
+      instructions: JSON.parse(row.instructions_json),
+    })),
+  };
+}
+
+// Adds the backup's recipes (replacing ones already saved from the same source) and its store.
+// Nothing is deleted. The whole file is checked before anything is written.
+async function restoreBackup(backup) {
+  if (!isPlainObject(backup) || backup.format !== BACKUP_FORMAT) throw new HttpError(422, BACKUP_INVALID);
+  const { version, recipes } = backup;
+  if (!Number.isInteger(version) || version < 1) throw new HttpError(422, BACKUP_INVALID);
+  if (version > BACKUP_VERSION) throw new HttpError(422, "This backup was made by a newer version of Supper Run.");
+  if (!Array.isArray(recipes)) throw new HttpError(422, BACKUP_INVALID);
+  if (recipes.length > BACKUP_MAX_RECIPES) {
+    throw new HttpError(422, `A backup can hold at most ${BACKUP_MAX_RECIPES} recipes.`);
+  }
+  const cleaned = [];
+  const keys = new Set();
+  recipes.forEach((value, index) => {
+    const recipe = backupRecipe(value);
+    if (!recipe) throw new HttpError(422, `Recipe ${index + 1} in the backup is not valid.`);
+    const key = JSON.stringify([recipe.source, recipe.source_recipe_id]);
+    if (keys.has(key)) throw new HttpError(422, `Recipe ${index + 1} appears twice in the backup.`);
+    keys.add(key);
+    cleaned.push(recipe);
+  });
+  let store = null;
+  if (backup.store !== null && backup.store !== undefined) {
+    store = validStore(backup.store);
+    if (!store) throw new HttpError(422, "The store in the backup is not valid.");
+  }
+
+  // The phone's database adapter has no transactions; restoring the same file again is safe.
+  const database = await getDatabase();
+  let added = 0;
+  for (const recipe of cleaned) {
+    const [exists] = await database.query(
+      "SELECT 1 AS found FROM saved_recipes WHERE source = ? AND source_recipe_id = ?",
+      [recipe.source, recipe.source_recipe_id],
+    );
+    if (!exists) added += 1;
+    // Same upsert as saveRecipeRecord(), but a new row keeps the backup's saved_at.
+    await database.run(
+      `INSERT INTO saved_recipes
+        (source, source_recipe_id, title, url, ingredients_json, instructions_json, servings, saved_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source, source_recipe_id) DO UPDATE SET
+          title = excluded.title,
+          url = excluded.url,
+          ingredients_json = excluded.ingredients_json,
+          instructions_json = excluded.instructions_json,
+          servings = excluded.servings`,
+      [
+        recipe.source,
+        recipe.source_recipe_id,
+        recipe.title,
+        recipe.url,
+        JSON.stringify(recipe.ingredients),
+        JSON.stringify(recipe.instructions),
+        recipe.servings,
+        recipe.saved_at,
+      ],
+    );
+  }
+  if (store) await putStorePreference(store);
+  return { added, updated: cleaned.length - added, store };
+}
+
 // --- Recipe search and import ---
 
 // Your own saved recipes whose title contains every word of the meal (e.g. "chili" -> "Grandma's Chili").
@@ -685,6 +835,8 @@ const ROUTES = [
   ["PUT", /^\/api\/recipes\/custom\/([^/]+)$/, updateCustomRecipe],
   ["DELETE", /^\/api\/recipes\/saved\/([^/]+)$/, deleteSavedRecipe],
   ["POST", /^\/api\/recipes\/saved\/([^/]+)\/refresh$/, refreshSavedRecipe],
+  ["GET", /^\/api\/backup$/, exportBackup],
+  ["POST", /^\/api\/backup\/restore$/, restoreBackup],
   ["POST", /^\/api\/recipes\/search$/, searchRecipes],
   ["POST", /^\/api\/recipes\/import$/, importRecipe],
   ["POST", /^\/api\/stores$/, searchStores],
